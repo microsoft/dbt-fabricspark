@@ -7,6 +7,20 @@
 - Experimental `streaming_table` models keep polling when `SHOW STREAMING TABLES`
   reports `stopping`. The submitted run must reach `stopped` and be inactive to succeed. (#337)
 
+### Dependencies
+
+- Updated locked Python dependencies to `paramiko` 5.1.0, `protobuf` 5.29.6,
+  and `semver` 3.2.0 (#326, #335, #336).
+- Updated `cross-spawn` to 7.1.2 (#339).
+
+### Known Limitations
+
+- The optional Azure CLI dependency chain still includes `sshtunnel` 0.1.5,
+  whose private-key discovery and loading use the removed `paramiko.DSSKey` API.
+  With Paramiko 5.1.0, affected SSH key paths, including Azure CLI Batch AI
+  private-key tunneling, raise `AttributeError`. This limitation is retained;
+  no compatibility shim is included.
+
 ## v1.13.14
 
 ### Features

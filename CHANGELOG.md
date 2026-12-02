@@ -1,6 +1,11 @@
 # Changelog
 
-## v1.13.16
+## v1.13.15
+
+### Bug Fixes
+
+- Experimental `streaming_table` models keep polling when `SHOW STREAMING TABLES`
+  reports `stopping`. The submitted run must reach `stopped` and be inactive to succeed. (#337)
 
 ### Dependencies
 
@@ -15,13 +20,6 @@
   With Paramiko 5.1.0, affected SSH key paths, including Azure CLI Batch AI
   private-key tunneling, raise `AttributeError`. This limitation is retained;
   no compatibility shim is included.
-
-## v1.13.15
-
-### Bug Fixes
-
-- Experimental `streaming_table` models keep polling when `SHOW STREAMING TABLES`
-  reports `stopping`. The submitted run must reach `stopped` and be inactive to succeed. (#337)
 
 ## v1.13.14
 

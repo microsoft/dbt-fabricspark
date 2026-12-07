@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.13.16
+
+### Bug Fixes
+
+- Experimental `streaming_table` models keep polling with backoff until the statement deadline
+  when `SHOW STREAMING TABLES` reports `metadata_unavailable`.
+
 ## v1.13.15
 
 ### Bug Fixes

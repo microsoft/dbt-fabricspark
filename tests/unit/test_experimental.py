@@ -161,13 +161,20 @@ def _await(adapter, rows, timeout=1000):
     return result, sleep, execute
 
 
-def test_transient_metadata_error_keeps_polling_with_backoff():
+@pytest.mark.parametrize(
+    ("status", "failure"),
+    [
+        ("metadata_error", CATALOG_TIMEOUT),
+        ("metadata_unavailable", "Ownership could not be verified: Future timed out"),
+    ],
+)
+def test_transient_metadata_keeps_polling_with_backoff(status, failure):
     unverified = _metadata(
         query_id=None,
         run_id=None,
-        status="metadata_error",
+        status=status,
         is_active=False,
-        last_failure=CATALOG_TIMEOUT,
+        last_failure=failure,
     )
     result, sleep, execute = _await(
         _retrying_adapter(),

@@ -196,7 +196,7 @@ def _await_streaming_table(
             )
         observed = matches[0]
         failure = observed["last_failure"]
-        if (
+        if observed["status"] == "metadata_unavailable" or (
             observed["status"] == "metadata_error"
             and isinstance(failure, str)
             and retry_policy.matches(RuntimeError(failure)) is not None

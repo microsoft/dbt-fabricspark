@@ -2,9 +2,8 @@
 
 ## Unreleased
 
-- Session-mode catalog retries distinguish initial lookups from ambiguous writes.
-  Managed Delta table models can opt into [verified replacement recovery](docs/RETRIES.md)
-  without replaying a committed write.
+- Session-mode managed Delta table models can opt into [verified replacement recovery](docs/RETRIES.md)
+  without replaying a committed write. Models without the opt-in keep their existing retry policy.
 
 ## v1.13.16
 

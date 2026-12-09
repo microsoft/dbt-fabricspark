@@ -6,6 +6,7 @@ import pytest
 from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
 
 from dbt.adapters.fabricspark.connections import FabricSparkConnectionManager
+from dbt.adapters.fabricspark.delta_receipt import RECEIPT_OPTION, DeltaReceipt
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.session import SessionConnection, SessionConnectionWrapper
 
@@ -166,6 +167,7 @@ def test_generic_retry_honours_connect_retries_as_retry_count() -> None:
 
 
 CTAS = "/* dbt */ create or replace table target using delta as select 1 as id"
+OPTED_IN_CTAS = CTAS.replace("using delta", f"using delta {RECEIPT_OPTION}")
 DRIVER_ANALYSIS = [
     "org.apache.spark.sql.catalyst.analysis.Analyzer$ResolveRelations$.resolveRelation",
     "org.apache.spark.sql.execution.QueryExecution.analyzed",
@@ -205,15 +207,11 @@ def _spark_failure(frames, message="catalog request timed out"):
     return SparkError(message, throwable)
 
 
-def _session_manager(plan="ReplaceTableAsSelect", policy=None):
+def _session_manager(policy=None):
     handle = object.__new__(SessionConnection)
     handle._fail_fast_cancelled = threading.Event()
     handle._analysis_error = ArithmeticError
     spark = handle._spark_session = mock.Mock()
-    parser = spark._jsparkSession.sessionState().sqlParser()
-    parser.parsePlan.return_value.getClass.return_value.getName.return_value = (
-        "org.apache.spark.sql.catalyst.plans.logical." + plan
-    )
     manager = _manager(None, policy=policy, connect_retries=8, retry_all=True)
     conn = manager.get_thread_connection()
     conn.credentials.method = "session"
@@ -221,8 +219,32 @@ def _session_manager(plan="ReplaceTableAsSelect", policy=None):
     return manager, handle, spark
 
 
+@pytest.fixture
+def tagged_sql(monkeypatch):
+    receipt = DeltaReceipt("`target`", [], "test-token")
+    tagged = OPTED_IN_CTAS.replace("__dbt_fabricspark_delta_receipt__", receipt.token)
+    monkeypatch.setattr(DeltaReceipt, "prepare", lambda spark, sql: (tagged, receipt))
+    return tagged
+
+
+def test_unopted_session_replace_retains_configured_post_commit_retry():
+    policy = MessageRetryPolicy(("UpdateCatalog$.replaceTable",), 2, 30, 60)
+    manager, handle, spark = _session_manager(policy=policy)
+    frames = [
+        "example.UpdateCatalog$.replaceTable",
+        "example.CreateDeltaTableCommand.runPostCommitUpdates",
+    ]
+    message = "catalog timed out" + "".join(f"\nat {frame}(X:1)" for frame in frames)
+    spark.sql.side_effect = [_spark_failure(frames, message), mock.Mock()]
+    with mock.patch.object(handle, "wait_for_retry") as wait:
+        manager.add_query(CTAS)
+    assert spark.sql.call_args_list == [mock.call(CTAS), mock.call(CTAS)]
+    wait.assert_called_once_with(30.0)
+    spark._jsparkSession.sessionState.assert_not_called()
+
+
 @pytest.mark.parametrize("safe_attempts", [0, 2])
-def test_catalog_write_outcome_is_checked_even_on_last_attempt(safe_attempts):
+def test_catalog_write_outcome_is_checked_even_on_last_attempt(safe_attempts, tagged_sql):
     policy = MessageRetryPolicy(("timed out",), 2, 4, 6)
     manager, handle, spark = _session_manager(policy=policy)
     failures = iter(
@@ -237,7 +259,7 @@ def test_catalog_write_outcome_is_checked_even_on_last_attempt(safe_attempts):
     history = ["unrelated previous writer"]
 
     def execute(sql):
-        assert sql == CTAS
+        assert sql == tagged_sql
         analysis_error = next(failures, None)
         if analysis_error:
             raise analysis_error
@@ -249,7 +271,7 @@ def test_catalog_write_outcome_is_checked_even_on_last_attempt(safe_attempts):
     spark.sql.side_effect = execute
     with mock.patch.object(handle, "wait_for_retry") as wait:
         with pytest.raises(DbtRuntimeError, match="not replayed.*Delta history"):
-            manager.add_query(CTAS, retryable_exceptions=(Exception,))
+            manager.add_query(OPTED_IN_CTAS, retryable_exceptions=(Exception,))
 
     assert history == ["unrelated previous writer", "this write"]
     assert spark.sql.call_count == safe_attempts + 1
@@ -260,30 +282,25 @@ def test_catalog_write_outcome_is_checked_even_on_last_attempt(safe_attempts):
 
 
 @pytest.mark.parametrize(
-    ("plan", "frames"),
+    "frames",
     [
-        ("ReplaceTableAsSelect", PATH_READ),
-        ("ReplaceTableAsSelect", DRIVER_ANALYSIS),
-        ("ReplaceTableAsSelect", PATH_READ + DRIVER_ANALYSIS[:-1] + ["example.Command.run"]),
-        (
-            "ReplaceTableAsSelect",
-            PATH_READ + ["example.UpdateCatalog.updateSchema"] + DRIVER_ANALYSIS,
-        ),
-        ("InsertIntoStatement", PATH_READ + DRIVER_ANALYSIS),
-        ("CompoundBody", PATH_READ + DRIVER_ANALYSIS),
+        PATH_READ,
+        DRIVER_ANALYSIS,
+        PATH_READ + DRIVER_ANALYSIS[:-1] + ["example.Command.run"],
+        PATH_READ + ["example.UpdateCatalog.updateSchema"] + DRIVER_ANALYSIS,
     ],
 )
-def test_unproven_session_write_never_reaches_fallbacks(plan, frames):
-    manager, handle, spark = _session_manager(plan)
+def test_unproven_opted_in_replace_never_reaches_fallbacks(frames, tagged_sql):
+    manager, handle, spark = _session_manager()
     spark.sql.side_effect = _spark_failure(frames)
     with mock.patch.object(handle, "wait_for_retry") as wait:
         with pytest.raises(DbtRuntimeError, match="not replayed"):
-            manager.add_query(CTAS, retryable_exceptions=(Exception,))
-    spark.sql.assert_called_once_with(CTAS)
+            manager.add_query(OPTED_IN_CTAS, retryable_exceptions=(Exception,))
+    spark.sql.assert_called_once_with(tagged_sql)
     wait.assert_not_called()
 
 
-def test_cancellation_during_catalog_backoff_does_not_restart_sql():
+def test_cancellation_during_catalog_backoff_does_not_restart_sql(tagged_sql):
     manager, handle, spark = _session_manager()
     spark.sql.side_effect = _spark_failure(PATH_READ + DRIVER_ANALYSIS)
 
@@ -293,20 +310,20 @@ def test_cancellation_during_catalog_backoff_does_not_restart_sql():
 
     with mock.patch.object(handle._fail_fast_cancelled, "wait", side_effect=cancel):
         with pytest.raises(DbtRuntimeError, match="cancelled"):
-            manager.add_query(CTAS)
-    spark.sql.assert_called_once_with(CTAS)
+            manager.add_query(OPTED_IN_CTAS)
+    spark.sql.assert_called_once_with(tagged_sql)
 
 
-def test_initial_catalog_failure_can_retry_to_success():
+def test_initial_catalog_failure_can_retry_to_success(tagged_sql):
     manager, handle, spark = _session_manager()
     spark.sql.side_effect = [_spark_failure(ARTIFACT_READ + DRIVER_ANALYSIS), mock.Mock()]
     with mock.patch.object(handle, "wait_for_retry") as wait:
-        manager.add_query(CTAS)
-    assert spark.sql.call_args_list == [mock.call(CTAS)] * 2
+        manager.add_query(OPTED_IN_CTAS)
+    assert spark.sql.call_args_list == [mock.call(tagged_sql)] * 2
     wait.assert_called_once()
 
 
-def test_nested_cause_is_not_evidence_of_the_outer_write_phase():
+def test_nested_cause_is_not_evidence_of_the_outer_write_phase(tagged_sql):
     manager, handle, spark = _session_manager()
     exc = _spark_failure([], "catalog unavailable\n" + "\n".join(PATH_READ + DRIVER_ANALYSIS))
     exc.java_exception.getCause.return_value = _spark_failure(
@@ -315,41 +332,15 @@ def test_nested_cause_is_not_evidence_of_the_outer_write_phase():
     spark.sql.side_effect = exc
     with mock.patch.object(handle, "wait_for_retry") as wait:
         with pytest.raises(DbtRuntimeError, match="not replayed.*catalog unavailable"):
-            manager.add_query(CTAS)
-    spark.sql.assert_called_once_with(CTAS)
+            manager.add_query(OPTED_IN_CTAS)
+    spark.sql.assert_called_once_with(tagged_sql)
     wait.assert_not_called()
 
 
 def test_catalog_read_retains_generic_retry():
-    manager, handle, spark = _session_manager("DescribeRelation")
+    manager, handle, spark = _session_manager()
     spark.sql.side_effect = [RuntimeError("catalog timeout"), mock.Mock()]
     with mock.patch.object(handle, "wait_for_retry") as wait:
         manager.add_query("describe table target")
     assert spark.sql.call_count == 2
     wait.assert_called_once_with(5)
-
-
-@pytest.mark.parametrize("plan", ["CreateTable", "DropTable"])
-@pytest.mark.parametrize("call", ["tableExists", "dropTable"])
-def test_v2_ddl_retries_only_the_initial_existence_check(plan, call):
-    manager, handle, spark = _session_manager(plan)
-    frames = PATH_READ + [
-        "example.OnelakeExternalCatalog.tableExists",
-        "example.AbstractDeltaCatalog.example$SupportsPathIdentifier$$super$tableExists",
-        "example.SupportsPathIdentifier.tableExists",
-        f"example.AbstractDeltaCatalog.{call}",
-        f"org.apache.spark.sql.execution.datasources.v2.{plan}Exec.run",
-        "org.apache.spark.sql.execution.datasources.v2.V2CommandExec.result$lzycompute",
-        "org.apache.spark.sql.classic.SparkSession.sql",
-        "py4j.reflection.MethodInvoker.invoke",
-    ]
-    spark.sql.side_effect = [_spark_failure(frames), mock.Mock()]
-    sql = "drop table target" if plan == "DropTable" else "create table target (id int)"
-    with mock.patch.object(handle, "wait_for_retry"):
-        if call == "tableExists":
-            manager.add_query(sql)
-            assert spark.sql.call_count == 2
-        else:
-            with pytest.raises(DbtRuntimeError, match="not replayed"):
-                manager.add_query(sql)
-            spark.sql.assert_called_once_with(sql)

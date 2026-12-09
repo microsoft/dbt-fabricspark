@@ -1,11 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from dbt_common.exceptions import DbtRuntimeError
-
-if TYPE_CHECKING:
-    from pyspark.sql import SparkSession
 
 _SQL = "org.apache.spark.sql."
 _EXEC = _SQL + "execution.QueryExecution."
@@ -13,23 +8,10 @@ _DATASET = _SQL + "classic.Dataset$."
 _SESSION = _SQL + "classic.SparkSession."
 _ACTIVE = _SQL + "SparkSession.withActive"
 _RESOLVE = _SQL + "catalyst.analysis.Analyzer$ResolveRelations$.resolveRelation"
-_LOGICAL = _SQL + "catalyst.plans.logical."
-_READ_PLANS = {
-    "Aggregate",
-    "DescribeColumn",
-    "DescribeRelation",
-    "Distinct",
-    "Except",
-    "Filter",
-    "GlobalLimit",
-    "Intersect",
-    "Project",
-    "Sort",
-    "Union",
-}
 
 
-def _initial_catalog_lookup(frames: list[str]) -> bool:
+def initial_catalog_lookup(exc: Exception) -> bool:
+    frames = _outer_frames(exc)
     try:
         resolve = frames.index(_RESOLVE)
         analyzed = frames.index(_EXEC + "analyzed", resolve)
@@ -102,31 +84,6 @@ def _outer_frames(exc: Exception) -> list[str]:
         ) from exc
 
 
-def _initial_existence_check(plan: str, frames: list[str]) -> bool:
-    command = _SQL + f"execution.datasources.v2.{plan}Exec.run"
-    try:
-        i = frames.index(command)
-    except ValueError:
-        return False
-    expected = [
-        ".OnelakeExternalCatalog.tableExists",
-        "super$tableExists",
-        ".SupportsPathIdentifier.tableExists",
-        ".AbstractDeltaCatalog.tableExists",
-    ]
-    return (
-        i >= 6
-        and all(f.endswith(suffix) for f, suffix in zip(frames[i - 4 : i], expected))
-        and ".AbstractDeltaCatalog." in frames[i - 3]
-        and any(f.endswith(".AzureStorageHandler.listPaths") for f in frames[: i - 5])
-        and frames[i - 5].endswith(".OnelakeExternalCatalog.getTable")
-        and frames[i + 1 : i + 2]
-        == [_SQL + "execution.datasources.v2.V2CommandExec.result$lzycompute"]
-        and sum(f.endswith("Exec.run") for f in frames) == 1
-        and _has_gateway_sql_tail(frames[i + 1 :])
-    )
-
-
 def _has_gateway_sql_tail(frames: list[str]) -> bool:
     try:
         i = frames.index(_SESSION + "sql")
@@ -152,37 +109,6 @@ def post_commit_catalog_timeout(exc: Exception) -> bool:
                 for f in frames[:i]
             )
     return False
-
-
-def session_catalog_retry(spark: SparkSession, sql: str, exc: Exception) -> bool:
-    """Return True for a proven initial table lookup, False for a read, else fail closed."""
-    from py4j.protocol import Py4JError
-    from pyspark.errors import PySparkException
-
-    try:
-        # Parse only: never analyze the plan, look up a table, or submit another statement.
-        plan = spark._jsparkSession.sessionState().sqlParser().parsePlan(sql)
-        name = plan.getClass().getName()
-        if name == _LOGICAL + "UnresolvedWith":
-            name = plan.child().getClass().getName()
-    except (Py4JError, PySparkException, OSError) as diagnostic:
-        raise unknown_write_outcome(
-            exc, f"Could not identify the statement: {diagnostic}. "
-        ) from exc
-
-    if name.startswith(_LOGICAL) and (
-        name.removeprefix(_LOGICAL) in _READ_PLANS or name.startswith(_LOGICAL + "Show")
-    ):
-        return False
-    kind = name.removeprefix(_LOGICAL)
-    if kind in {"CreateTableAsSelect", "ReplaceTableAsSelect", "CreateTable", "DropTable"}:
-        frames = _outer_frames(exc)
-        if _initial_catalog_lookup(frames) or (
-            kind in {"CreateTable", "DropTable"} and _initial_existence_check(kind, frames)
-        ):
-            return True
-
-    raise unknown_write_outcome(exc) from exc
 
 
 def unknown_write_outcome(exc: Exception, detail: str = "") -> DbtRuntimeError:

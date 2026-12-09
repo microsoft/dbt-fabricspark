@@ -80,8 +80,7 @@ class MessageRetryPolicy:
         return None
 
     def delay_for_attempt(self, attempt: int) -> float:
-        normalized_attempt = max(attempt, 1)
-        return min(
-            self.initial_wait_seconds * (2 ** (normalized_attempt - 1)),
-            self.max_wait_seconds,
-        )
+        exponent = max(attempt - 1, 0)
+        if exponent >= math.log2(self.max_wait_seconds) - math.log2(self.initial_wait_seconds):
+            return self.max_wait_seconds
+        return min(math.ldexp(self.initial_wait_seconds, exponent), self.max_wait_seconds)

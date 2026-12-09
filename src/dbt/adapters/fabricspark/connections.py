@@ -1,4 +1,5 @@
 import os
+import random
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -33,6 +34,7 @@ from dbt.adapters.fabricspark.concurrent_livy import (
     HighConcurrencyReplPool,
     HighConcurrencySessionManager,
 )
+from dbt.adapters.fabricspark.delta_receipt import RECEIPT_OPTION, DeltaReceipt
 from dbt.adapters.fabricspark.livysession import (
     LivySessionConnectionWrapper,
     LivySessionManager,
@@ -40,6 +42,10 @@ from dbt.adapters.fabricspark.livysession import (
 )
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.relation import FabricSparkRelation
+from dbt.adapters.fabricspark.session_retry import (
+    post_commit_catalog_timeout,
+    unknown_write_outcome,
+)
 from dbt.adapters.sql import SQLConnectionManager
 
 logger = AdapterLogger("Microsoft Fabric-Spark")
@@ -559,19 +565,36 @@ class FabricSparkConnectionManager(SQLConnectionManager):
         ):
             attempt = 1
             generic_attempt_limit = (connection.credentials.connect_retries or 2) + 1
+            session = connection.credentials.method == FabricSparkConnectionMethod.SESSION
+            receipt = None
+            if session and RECEIPT_OPTION in sql:
+                if bindings:
+                    raise DbtRuntimeError("verify_delta_replace does not support bound parameters")
+                sql, receipt = DeltaReceipt.prepare(cursor.handle._spark_session, sql)
             while True:
                 try:
                     cursor.execute(sql, bindings)
                     return
                 except Exception as e:
+                    message = str(e).lower()
+                    if session:
+                        cursor.handle.require_not_cancelled()
+                        if "cancelled" in message or "canceled" in message:
+                            raise
+                    if receipt and not self.retries_disabled() and post_commit_catalog_timeout(e):
+                        cursor.verify_delta_replace(receipt, retry_policy, e)
+                        return
+                    if ".runpostcommitupdates(" in message:
+                        raise unknown_write_outcome(e) from e
                     if self.retries_disabled():
                         raise
 
-                    message = str(e).lower()
                     is_statement_timeout = (
                         "increase `statement_timeout` in profiles.yml" in message
                     )
                     is_permanent = _is_permanent_error(e)
+                    if session and (is_permanent or is_statement_timeout):
+                        raise
                     job_retry_match = (
                         None if is_statement_timeout or is_permanent else retry_policy.matches(e)
                     )
@@ -589,7 +612,20 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                         and not is_permanent
                     )
 
-                    if job_retry_match is not None:
+                    if not (
+                        job_retry_match
+                        or is_type_retryable
+                        or retryable_message
+                        or is_retry_all_fallback
+                        or (session and "timed out" in message)
+                    ):
+                        raise
+                    if session and cursor.catalog_retry(e):
+                        attempt_limit = retry_policy.max_retries + 1
+                        cap = retry_policy.delay_for_attempt(attempt)
+                        delay = random.uniform(cap / 2, cap)
+                        retry_reason = "initial_catalog_lookup"
+                    elif job_retry_match is not None:
                         attempt_limit = retry_policy.max_retries + 1
                         delay = retry_policy.delay_for_attempt(attempt)
                         retry_reason = f"job_retry:{job_retry_match}"
@@ -618,7 +654,10 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                             args=[],
                         )
                     )
-                    time.sleep(delay)
+                    if session:
+                        cursor.handle.wait_for_retry(delay)
+                    else:
+                        time.sleep(delay)
                     attempt += 1
 
         connection = self.get_thread_connection()

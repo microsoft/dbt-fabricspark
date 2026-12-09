@@ -49,7 +49,7 @@ fabric-spark-test:
         # Retry & Shortcuts
         retry_all: true
         enable_job_retry: true
-        job_retry_on_messages: []                  # Empty means no query retries
+        job_retry_on_messages: []                  # No additional message patterns
         job_retry_max_attempts: 3                  # Total attempts
         job_retry_initial_wait_seconds: 30
         job_retry_max_wait_seconds: 300

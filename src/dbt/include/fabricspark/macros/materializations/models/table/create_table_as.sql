@@ -14,7 +14,14 @@
         {%- set compiled_code = get_select_subquery(compiled_code) %}
       {% endif %}
       {{ file_format_clause() }}
-      {{ options_clause() }}
+      {% if config.get('verify_delta_replace', false) %}
+        {% if not adapter.is_session_method() or config.get('file_format') != 'delta' or config.get('options') %}
+          {{ exceptions.raise_compiler_error("verify_delta_replace requires session-mode Delta and no custom OPTIONS") }}
+        {% endif %}
+        OPTIONS ('userMetadata' '__dbt_fabricspark_delta_receipt__')
+      {% else %}
+        {{ options_clause() }}
+      {% endif %}
       {{ tblproperties_clause() }}
       {{ partition_cols(label="partitioned by") }}
       {{ clustered_cols(label="clustered by") }}

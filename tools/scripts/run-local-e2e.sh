@@ -77,8 +77,10 @@ if [[ "${BACKEND}" == "session" ]]; then
     uv pip install \
         "${WHEEL}[spark]" \
         "pyspark==${SPARK_RUNTIME_VERSION}" \
-        "dbt-core<2.0"
+        "dbt-core<2.0" pytest
     export PYSPARK_PYTHON="${VENV_DIR}/bin/python"
+    PYTHONPATH="${ADAPTER_DIR}" python -m pytest -c /dev/null --confcutdir="${ADAPTER_DIR}/tests/local" -q \
+        "${ADAPTER_DIR}/tests/local/test_delta_receipt.py"
 else
     uv pip install "${WHEEL}" "dbt-core<2.0"
     python -c "import importlib.util; assert importlib.util.find_spec('pyspark') is None"

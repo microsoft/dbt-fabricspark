@@ -62,11 +62,11 @@ prompts:
     type: 'int'
     default: 1
   enable_job_retry:
-    hint: Retry a failed Spark SQL statement or MLV refresh when its error matches job_retry_on_messages.
+    hint: Enable message-pattern retries and retries of proven initial catalog reads for session-mode CTAS.
     type: 'bool'
     default: true
   job_retry_max_attempts:
-    hint: Total operation attempts when a configured message matches.
+    hint: Total attempts for matching failures or proven initial catalog reads.
     type: 'int'
     default: 3
   job_retry_initial_wait_seconds:

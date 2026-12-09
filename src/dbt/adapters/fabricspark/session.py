@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -21,6 +22,9 @@ from dbt.adapters.fabricspark.credentials import (
     DEFAULT_STREAM_STOP_TIMEOUT_SECONDS,
     _validate_stream_stop_timeout_seconds,
 )
+from dbt.adapters.fabricspark.delta_receipt import DeltaReceipt, UnverifiedDeltaWrite
+from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
+from dbt.adapters.fabricspark.session_retry import session_catalog_retry, unknown_write_outcome
 
 if TYPE_CHECKING:
     from pyspark.sql import DataFrame, Row
@@ -141,6 +145,7 @@ class SessionCursor:
         self._fetch_index = 0
         self._job_group_id: Optional[str] = None
         self._job_description: Optional[str] = None
+        self._submitted_sql: Optional[str] = None
 
     def __enter__(self) -> SessionCursor:
         return self
@@ -206,6 +211,7 @@ class SessionCursor:
                 spark_context.setLocalProperty(name, value)
 
     def execute(self, sql: str, *parameters: Any) -> None:
+        self._submitted_sql = None
         self._connection.require_not_cancelled()
         if parameters:
             sql = sql % parameters
@@ -218,9 +224,17 @@ class SessionCursor:
         try:
             with self._job_group():
                 self._connection.require_not_cancelled()
+                self._submitted_sql = sql
                 self._df = self._spark_session.sql(sql)
+                self._submitted_sql = None
         except self._analysis_error as exc:
             raise DbtRuntimeError(str(exc)) from exc
+
+    def catalog_retry(self, exc: Exception) -> bool:
+        sql, self._submitted_sql = self._submitted_sql, None
+        if sql is None:
+            raise unknown_write_outcome(exc) from exc
+        return session_catalog_retry(self._spark_session, sql, exc)
 
     def execute_seed_insert(
         self,
@@ -299,6 +313,10 @@ class SessionConnection:
     def require_not_cancelled(self) -> None:
         if self._fail_fast_cancelled.is_set():
             raise DbtRuntimeError("Spark session was cancelled because another dbt node failed")
+
+    def wait_for_retry(self, delay: float) -> None:
+        if self._fail_fast_cancelled.wait(delay):
+            self.require_not_cancelled()
 
     def cursor(self) -> SessionCursor:
         return SessionCursor(self)
@@ -389,6 +407,50 @@ class SessionConnectionWrapper(FabricSparkConnectionWrapper):
 
     def rollback(self, *args: Any, **kwargs: Any) -> None:
         logger.debug("NotImplemented: rollback")
+
+    def catalog_retry(self, exc: Exception) -> bool:
+        if self._cursor is None:
+            raise unknown_write_outcome(exc) from exc
+        return self._cursor.catalog_retry(exc)
+
+    def verify_delta_replace(
+        self, receipt: DeltaReceipt, policy: MessageRetryPolicy, original: Exception
+    ) -> None:
+        from py4j.protocol import Py4JError
+        from pyspark.errors import PySparkException
+
+        if self._cursor is None:
+            raise unknown_write_outcome(original) from original
+        attempts = min(policy.max_retries + 1, 3)
+        for attempt in range(1, attempts + 1):
+            with self._cursor._job_group():
+                try:
+                    version = receipt.verify(self.handle._spark_session)
+                except (
+                    UnverifiedDeltaWrite,
+                    Py4JError,
+                    PySparkException,
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    AttributeError,
+                    TypeError,
+                ) as err:
+                    self.handle.require_not_cancelled()
+                    if attempt == attempts:
+                        raise unknown_write_outcome(
+                            original, f"Read-only verification failed: {err}. "
+                        ) from original
+                else:
+                    self.handle.require_not_cancelled()
+                    logger.info(
+                        f"Verified Delta replacement of {receipt.target} at version {version}; SQL was not replayed"
+                    )
+                    self._cursor._rows = []
+                    self._cursor._submitted_sql = None
+                    return
+            cap = policy.delay_for_attempt(attempt)
+            self.handle.wait_for_retry(random.uniform(cap / 2, cap))
 
     def load_seed(
         self,

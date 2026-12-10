@@ -35,7 +35,8 @@ error that a rule above would retry:
   - The latest commit carries the tag and the catalog matches it: the model
     succeeds without running the statement again.
   - No commit carries the tag: the retry continues. If the table is not
-    registered, a tagged commit at its default managed location fails the model.
+    registered, the model fails, because a new table's commit can precede its
+    registration at a location the adapter cannot verify.
   - The commit carries the tag but the catalog record is stale: if the analyzed
     query, including views and subqueries, reads only other Delta tables, by
     Delta table ID rather than path, and runs no user-defined code, the adapter

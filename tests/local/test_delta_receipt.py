@@ -131,12 +131,15 @@ def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, tmp
     assert {"changeDataFeed", "deletionVectors"} <= set(features)
 
 
-def test_unregistered_first_replacement_is_not_run_again(spark, monkeypatch, tmp_path):
-    target = "default.receipt_" + uuid.uuid4().hex
+@pytest.mark.parametrize("relocated", [False, True])
+def test_unregistered_first_replacement_is_not_run_again(spark, monkeypatch, tmp_path, relocated):
+    database = "receipt_" + uuid.uuid4().hex
+    target = f"{database}.first"
     execute = spark.sql
+    execute(f"CREATE DATABASE {database}")
     manager, handle = _session_manager()
     handle._spark_session = spark
-    submitted = []
+    submitted, locations = [], []
 
     def inject(query, *args, **kwargs):
         if not query.startswith("CREATE OR REPLACE"):
@@ -144,18 +147,20 @@ def test_unregistered_first_replacement_is_not_run_again(spark, monkeypatch, tmp
         submitted.append(query)
         execute(query)
         location = execute(f"DESCRIBE DETAIL {target}").head().location.removeprefix("file:")
+        locations.append(location)
         shutil.copytree(location, tmp_path / "committed")
         execute(f"DROP TABLE {target}")
         shutil.move(tmp_path / "committed", location)
+        if relocated:
+            execute(f"ALTER DATABASE {database} SET LOCATION '{tmp_path / 'elsewhere'}'")
         raise _spark_failure(POST_COMMIT)
 
     monkeypatch.setattr(spark, "sql", inject)
-    with pytest.raises(
-        DbtRuntimeError, match="committed to .* but is not registered.*not run again"
-    ):
+    with pytest.raises(DbtRuntimeError, match="not registered.*not run again"):
         manager.add_query(
             f"CREATE OR REPLACE TABLE {target} USING DELTA {RECEIPT_OPTION} AS SELECT 1 AS id",
             auto_begin=False,
         )
     assert len(submitted) == 1
     assert not spark.catalog.tableExists(target)
+    assert len(execute(f"DESCRIBE HISTORY delta.`{locations[0]}`").collect()) == 1

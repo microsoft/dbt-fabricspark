@@ -130,23 +130,11 @@ class DeltaReceipt:
         except AnalysisException as err:
             if getattr(err, "getCondition", err.getErrorClass)() != "TABLE_OR_VIEW_NOT_FOUND":
                 raise
-            # A new table is committed to its managed location before it is registered.
-            state = spark._jsparkSession.sessionState()
-            try:
-                ident = state.sqlParser().parseTableIdentifier(self.target)
-            except Exception:
-                raise UnverifiedDeltaWrite(
-                    "The target is not registered and has no known location"
-                )
-            path = state.catalog().defaultTablePath(ident).toString()
-            delta = spark._jvm.io.delta.tables.DeltaTable
-            if delta.isDeltaTable(spark._jsparkSession, path) and self._versions(
-                spark, "delta." + _quoted(path)
-            ):
-                raise UnverifiedDeltaWrite(
-                    f"The replacement committed to {path} but is not registered"
-                )
-            return None
+            # A new table is committed before it is registered, at a location the client
+            # cannot verify, so absence of a commit cannot be shown.
+            raise UnverifiedDeltaWrite(
+                "The target is not registered, so a commit to its location cannot be ruled out"
+            )
         head = self._head(spark, self.target)
         if head is None or head.userMetadata != self.token:
             if self._versions(spark, self.target):

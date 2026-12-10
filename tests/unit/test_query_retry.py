@@ -267,11 +267,13 @@ def test_nested_cause_is_not_evidence_of_initial_lookup():
 
 def test_ineligible_receipt_option_is_removed():
     spark = mock.Mock()
-    spark.conf.get.side_effect = RuntimeError("unavailable")
-    assert DeltaReceipt.prepare(spark, CTAS.format(option=RECEIPT_OPTION)) == (
-        CTAS.format(option=""),
-        None,
-    )
+    spark._jsparkSession.sessionState.side_effect = RuntimeError("unavailable")
+    with mock.patch("dbt.adapters.fabricspark.delta_receipt.logger") as logger:
+        assert DeltaReceipt.prepare(spark, CTAS.format(option=RECEIPT_OPTION)) == (
+            CTAS.format(option=""),
+            None,
+        )
+    assert "unavailable" in logger.warning.call_args.args[0]
 
 
 def _session_manager():

@@ -131,6 +131,38 @@ def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, tmp
     assert {"changeDataFeed", "deletionVectors"} <= set(features)
 
 
+def test_session_user_metadata_replacement_is_not_run_again(spark, monkeypatch):
+    target = "default.receipt_" + uuid.uuid4().hex
+    execute = spark.sql
+    execute(f"CREATE TABLE {target} USING DELTA AS SELECT 0 AS id")
+    manager, handle = _session_manager()
+    handle._spark_session = spark
+    clock = mock.Mock(wraps=time, sleep=lambda _: None)
+    monkeypatch.setattr("dbt.adapters.fabricspark.connections.time", clock)
+    submitted = []
+
+    def inject(query, *args, **kwargs):
+        if not query.startswith("CREATE OR REPLACE"):
+            return execute(query, *args, **kwargs)
+        submitted.append(query)
+        execute(query)
+        raise _spark_failure(POST_COMMIT)
+
+    monkeypatch.setattr(spark, "sql", inject)
+    spark.conf.set("spark.databricks.delta.commitInfo.userMetadata", "audit")
+    try:
+        with pytest.raises(DbtRuntimeError, match="userMetadata.*not run again"):
+            manager.add_query(
+                f"CREATE OR REPLACE TABLE {target} USING DELTA {RECEIPT_OPTION} AS SELECT 1 AS id",
+                auto_begin=False,
+            )
+    finally:
+        spark.conf.unset("spark.databricks.delta.commitInfo.userMetadata")
+    assert len(submitted) == 1
+    history = execute(f"DESCRIBE HISTORY {target}").collect()
+    assert [row.userMetadata for row in history] == ["audit", None]
+
+
 @pytest.mark.parametrize("relocated", [False, True])
 def test_unregistered_first_replacement_is_not_run_again(spark, monkeypatch, tmp_path, relocated):
     database = "receipt_" + uuid.uuid4().hex

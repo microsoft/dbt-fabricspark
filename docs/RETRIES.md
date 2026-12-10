@@ -25,8 +25,11 @@ operation can produce duplicate effects.
 With `method: session`, a `table` model with `file_format: delta` and no custom
 `options` tags its `CREATE OR REPLACE TABLE ... AS SELECT` with a unique Delta
 `userMetadata` value. Tagging is skipped for a location, comment, table
-properties, or non-identity partitioning. When a tagged statement fails with an
-error that a rule above would retry:
+properties, or non-identity partitioning. If the session sets
+`spark.databricks.delta.commitInfo.userMetadata`, the commit keeps that value
+instead of the tag, so a failure that is not shown to precede the command fails
+the model without running the statement again. When a tagged statement fails
+with an error that a rule above would retry:
 
 - If the Spark stack shows the failure happened while resolving relations in the
   catalog, before the command ran, the statement is retried as usual.

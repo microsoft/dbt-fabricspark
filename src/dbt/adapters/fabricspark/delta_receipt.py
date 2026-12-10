@@ -6,9 +6,12 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Optional
 
+from dbt.adapters.events.logging import AdapterLogger
+
 if TYPE_CHECKING:
     from pyspark.sql import SparkSession
 
+logger = AdapterLogger("Microsoft Fabric-Spark")
 RECEIPT_OPTION = "OPTIONS ('userMetadata' '__dbt_fabricspark_delta_receipt__')"
 _RTAS = "CREATE OR REPLACE TABLE AS SELECT"
 _SAFE_PACKAGES = (
@@ -47,20 +50,19 @@ class DeltaReceipt:
     sql: str
     target: str
     partitions: list[str]
-    token: str
+    token: Optional[str]
 
     @classmethod
     def prepare(cls, spark: SparkSession, sql: str) -> tuple[str, Optional[DeltaReceipt]]:
         try:
             receipt = cls._parse(spark, sql) if sql.count(RECEIPT_OPTION) == 1 else None
-        except Exception:
+        except Exception as err:
+            logger.warning(f"Delta replacement is not tagged, so retries can replay it: {err}")
             receipt = None
         return (receipt.sql, receipt) if receipt else (sql.replace(RECEIPT_OPTION, ""), None)
 
     @classmethod
     def _parse(cls, spark: SparkSession, sql: str) -> Optional[DeltaReceipt]:
-        if spark.conf.get("spark.databricks.delta.commitInfo.userMetadata", None):
-            return None
         plan = spark._jsparkSession.sessionState().sqlParser().parsePlan(sql)
         if not (
             plan.getClass().getName()
@@ -92,9 +94,11 @@ class DeltaReceipt:
             if transform.name() != "identity" or len(fields) != 1:
                 return None
             partitions.append(fields[0])
-        token = _token()
+        # A session-level userMetadata is kept, so the commit cannot carry a receipt.
+        metadata = spark.conf.get("spark.databricks.delta.commitInfo.userMetadata", None)
+        token = None if metadata else _token()
         return cls(
-            sql.replace(RECEIPT_OPTION, f"OPTIONS ('userMetadata' '{token}')"),
+            sql.replace(RECEIPT_OPTION, f"OPTIONS ('userMetadata' '{token}')" if token else ""),
             ".".join(_quoted(name) for name in names),
             partitions,
             token,
@@ -125,6 +129,8 @@ class DeltaReceipt:
     def verify(self, spark: SparkSession) -> Optional[int]:
         from pyspark.errors import AnalysisException
 
+        if self.token is None:
+            raise UnverifiedDeltaWrite("Session-level Delta userMetadata replaces the receipt")
         try:
             spark.catalog.refreshTable(self.target)
         except AnalysisException as err:

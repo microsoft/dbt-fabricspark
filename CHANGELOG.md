@@ -1,15 +1,13 @@
 # Changelog
 
-## Unreleased
+## v1.13.16
+
+### Bug Fixes
 
 - Preserve Spark SQL optimizer hints (`/*+ ... */`) in singleton and high-concurrency
   Livy submissions while continuing to remove ordinary block comments.
 - Session-mode Delta table models check Delta history before retrying a failed replacement, so a
   committed write is not replayed. See [retries](docs/RETRIES.md).
-
-## v1.13.16
-
-### Bug Fixes
 
 - Experimental `streaming_table` models keep polling with backoff until the statement deadline
   when `SHOW STREAMING TABLES` reports `metadata_unavailable`.

@@ -14,7 +14,11 @@
         {%- set compiled_code = get_select_subquery(compiled_code) %}
       {% endif %}
       {{ file_format_clause() }}
-      {{ options_clause() }}
+      {% if config.get('materialized') == 'table' and config.get('file_format') == 'delta' and config.get('options') is none and adapter.is_session_method() %}
+        OPTIONS ('userMetadata' '__dbt_fabricspark_delta_receipt__')
+      {% else %}
+        {{ options_clause() }}
+      {% endif %}
       {{ tblproperties_clause() }}
       {{ partition_cols(label="partitioned by") }}
       {{ clustered_cols(label="clustered by") }}

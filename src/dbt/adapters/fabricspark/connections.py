@@ -33,6 +33,7 @@ from dbt.adapters.fabricspark.concurrent_livy import (
     HighConcurrencyReplPool,
     HighConcurrencySessionManager,
 )
+from dbt.adapters.fabricspark.delta_receipt import DeltaReceipt
 from dbt.adapters.fabricspark.livysession import (
     LivySessionConnectionWrapper,
     LivySessionManager,
@@ -40,6 +41,7 @@ from dbt.adapters.fabricspark.livysession import (
 )
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.relation import FabricSparkRelation
+from dbt.adapters.fabricspark.session_retry import initial_catalog_lookup
 from dbt.adapters.sql import SQLConnectionManager
 
 logger = AdapterLogger("Microsoft Fabric-Spark")
@@ -559,6 +561,12 @@ class FabricSparkConnectionManager(SQLConnectionManager):
         ):
             attempt = 1
             generic_attempt_limit = (connection.credentials.connect_retries or 2) + 1
+            receipt = None
+            if (
+                connection.credentials.method == FabricSparkConnectionMethod.SESSION
+                and not bindings
+            ):
+                sql, receipt = DeltaReceipt.prepare(cursor.handle._spark_session, sql)
             while True:
                 try:
                     cursor.execute(sql, bindings)
@@ -591,11 +599,11 @@ class FabricSparkConnectionManager(SQLConnectionManager):
 
                     if job_retry_match is not None:
                         attempt_limit = retry_policy.max_retries + 1
-                        delay = retry_policy.delay_for_attempt(attempt)
+                        backoff = retry_policy.delay_for_attempt
                         retry_reason = f"job_retry:{job_retry_match}"
                     elif is_type_retryable or retryable_message or is_retry_all_fallback:
                         attempt_limit = generic_attempt_limit
-                        delay = min(5 * (2 ** (attempt - 1)), 60)
+                        backoff = _generic_backoff
                         retry_reason = (
                             "retry_all"
                             if is_retry_all_fallback
@@ -604,9 +612,16 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     else:
                         raise
 
+                    if (
+                        receipt is not None
+                        and not initial_catalog_lookup(e)
+                        and cursor.recover_delta_replace(receipt, e, attempt_limit, backoff)
+                    ):
+                        return
                     if attempt >= attempt_limit:
                         raise
 
+                    delay = backoff(attempt)
                     fire_event(
                         AdapterEventDebug(
                             name="FabricSpark",
@@ -666,6 +681,10 @@ class FabricSparkConnectionManager(SQLConnectionManager):
             )
 
             return connection, cursor
+
+
+def _generic_backoff(attempt: int) -> float:
+    return min(5 * (2 ** (attempt - 1)), 60)
 
 
 def _is_retryable_error(exc: Exception) -> str:

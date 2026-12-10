@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Session-mode Delta table models check Delta history before retrying a failed replacement, so a
+  committed write is not replayed. See [retries](docs/RETRIES.md).
+
 ## v1.13.16
 
 ### Bug Fixes

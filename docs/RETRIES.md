@@ -20,6 +20,41 @@ exponential backoff; non-matching failures return immediately without retrying.
 Use narrow patterns because replaying a non-idempotent SQL statement or API
 operation can produce duplicate effects.
 
+## Delta table replacements in session mode
+
+With `method: session`, a `table` model with `file_format: delta` and no custom
+`options` tags its `CREATE OR REPLACE TABLE ... AS SELECT` with a unique Delta
+`userMetadata` value. Tagging is skipped for a location, comment, table
+properties, or non-identity partitioning. If the session sets
+`spark.databricks.delta.commitInfo.userMetadata`, the commit keeps that value
+instead of the tag, so a failure that is not shown to precede the command fails
+the model without running the statement again. When a tagged statement fails
+with an error that a rule above would retry:
+
+- If the Spark stack shows the failure happened while resolving relations in the
+  catalog, before the command ran, the statement is retried as usual.
+- Otherwise the adapter first reads the table's Delta history and catalog
+  record, retrying those reads with jittered backoff up to the same attempt limit.
+  - The latest commit carries the tag and the catalog matches it: the model
+    succeeds without running the statement again.
+  - No commit carries the tag: the retry continues. If the table is not
+    registered, the model fails, because a new table's commit can precede its
+    registration at a location the adapter cannot verify.
+  - The commit carries the tag but the catalog record is stale: if the analyzed
+    query, including views and subqueries, reads only other Delta tables, by
+    Delta table ID rather than path, and runs no user-defined code, the adapter
+    runs **one** fresh full replacement with a new
+    tag. It reads current source data and adds another Delta version and
+    change-feed events.
+  - A newer commit, unreadable history, a stale catalog after the fresh
+    replacement, or a query that cannot safely run again fails the model
+    without resubmitting the statement.
+
+The adapter does not lock the table. Another writer or maintenance job that
+commits to the target during the run makes verification fail rather than
+succeed, so schedule them apart. Untagged statements keep the configured retry
+behavior, which can replay a write that already committed.
+
 While a `streaming_table` model awaits its run, a `metadata_error` status row whose
 failure matches a pattern is treated as a transient catalog read. The adapter keeps
 polling with the same backoff until `statement_timeout`; any other failure still

@@ -4,13 +4,14 @@ import datetime as dt
 import json
 import logging
 import os
+import random
 import re
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Iterator, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, Tuple, Union
 
 from dbt_common.exceptions import DbtRuntimeError
 from dbt_common.utils.encoding import DECIMALS
@@ -21,6 +22,7 @@ from dbt.adapters.fabricspark.credentials import (
     DEFAULT_STREAM_STOP_TIMEOUT_SECONDS,
     _validate_stream_stop_timeout_seconds,
 )
+from dbt.adapters.fabricspark.delta_receipt import DeltaReceipt, StaleCatalog, UnverifiedDeltaWrite
 
 if TYPE_CHECKING:
     from pyspark.sql import DataFrame, Row
@@ -300,11 +302,23 @@ class SessionConnection:
         if self._fail_fast_cancelled.is_set():
             raise DbtRuntimeError("Spark session was cancelled because another dbt node failed")
 
+    def wait_for_retry(self, delay: float) -> None:
+        if self._fail_fast_cancelled.wait(delay):
+            self.require_not_cancelled()
+
     def cursor(self) -> SessionCursor:
         return SessionCursor(self)
 
     def close(self) -> None:
         pass
+
+
+def _unknown_outcome(error: BaseException, detail: str) -> DbtRuntimeError:
+    return DbtRuntimeError(
+        f"{detail}. The statement was not run again because its outcome is unknown. "
+        f"Inspect the target's Delta history and catalog metadata before rerunning. "
+        f"Original error: {error}"
+    )
 
 
 class SessionConnectionWrapper(FabricSparkConnectionWrapper):
@@ -389,6 +403,78 @@ class SessionConnectionWrapper(FabricSparkConnectionWrapper):
 
     def rollback(self, *args: Any, **kwargs: Any) -> None:
         logger.debug("NotImplemented: rollback")
+
+    def recover_delta_replace(
+        self,
+        receipt: DeltaReceipt,
+        error: Exception,
+        limit: int,
+        backoff: Callable[[int], float],
+    ) -> bool:
+        assert self._cursor is not None
+        logger.info(f"Checking Delta history for {receipt.target} after: {type(error).__name__}")
+        rebuilt = False
+        while True:
+            try:
+                version = self._probe_delta_replace(receipt, error, limit, backoff)
+            except StaleCatalog as stale:
+                if rebuilt:
+                    raise _unknown_outcome(error, str(stale)) from error
+                receipt, rebuilt = receipt.renew(), True
+                logger.warning(f"{stale} for {receipt.target}; running one fresh full replacement")
+                try:
+                    self.execute(receipt.sql)
+                    logger.info(f"Fresh full replacement of {receipt.target} succeeded")
+                    return True
+                except Exception as rebuild_error:
+                    self.handle.require_not_cancelled()
+                    error = rebuild_error
+                    continue
+            except UnverifiedDeltaWrite as conflict:
+                raise _unknown_outcome(error, str(conflict)) from error
+            if version is not None:
+                logger.info(
+                    f"Verified Delta replacement of {receipt.target} at version {version}; "
+                    "SQL was not run again"
+                )
+                self._cursor._rows = []
+                return True
+            if rebuilt:
+                raise error
+            logger.info(f"No Delta commit for {receipt.target}; applying the retry policy")
+            return False
+
+    def _probe_delta_replace(
+        self,
+        receipt: DeltaReceipt,
+        error: Exception,
+        limit: int,
+        backoff: Callable[[int], float],
+    ) -> Optional[int]:
+        from py4j.protocol import Py4JError
+        from pyspark.errors import PySparkException
+
+        assert self._cursor is not None
+        attempts = max(limit, 1)
+        for attempt in range(1, attempts + 1):
+            try:
+                with self._cursor._job_group():
+                    return receipt.verify(self.handle._spark_session)
+            except (
+                Py4JError,
+                PySparkException,
+                OSError,
+                ValueError,
+                KeyError,
+                AttributeError,
+                TypeError,
+            ) as err:
+                self.handle.require_not_cancelled()
+                failure = err
+            if attempt < attempts:
+                cap = backoff(attempt)
+                self.handle.wait_for_retry(random.uniform(cap / 2, cap))
+        raise _unknown_outcome(error, f"Delta history was unreadable: {failure}") from failure
 
     def load_seed(
         self,

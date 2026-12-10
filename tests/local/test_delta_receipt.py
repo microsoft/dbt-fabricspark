@@ -1,3 +1,4 @@
+import shutil
 import time
 import uuid
 from unittest import mock
@@ -45,6 +46,7 @@ OUTCOMES = {
     "stale_again": (4, 2, "0", "not run again"),
     "self_reference": (3, 1, "0", "reads the target.*not run again"),
     "target_view": (3, 1, "0", "reads the target.*not run again"),
+    "target_alias": (3, 1, "0", "reads the target.*not run again"),
     "udf_view": (3, 1, "0", "user code.*not run again"),
     "unrelated_commit": (3, 2, "1", "newer Delta commit"),
     "unreadable": (3, 1, "1", "unreadable"),
@@ -52,7 +54,7 @@ OUTCOMES = {
 
 
 @pytest.mark.parametrize("outcome", OUTCOMES)
-def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, outcome):
+def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, tmp_path, outcome):
     submissions, head_version, catalog_version, error = OUTCOMES[outcome]
     target = "default.receipt_" + uuid.uuid4().hex
     execute = spark.sql
@@ -65,7 +67,13 @@ def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, out
     execute(f"CREATE VIEW {target}_view AS SELECT id FROM {reads}")
     spark.udf.register("same", lambda value: value, "int")
     execute(f"CREATE OR REPLACE TEMP VIEW udf_source AS SELECT same(id) AS id FROM {reads}")
-    source = {"self_reference": target, "udf_view": "udf_source"}.get(outcome, f"{target}_view")
+    alias = tmp_path / "alias"
+    alias.symlink_to(execute(f"DESCRIBE DETAIL {target}").head().location.removeprefix("file:"))
+    source = {
+        "self_reference": target,
+        "udf_view": "udf_source",
+        "target_alias": f"delta.`{alias}`",
+    }.get(outcome, f"{target}_view")
     sql = (
         f"CREATE OR REPLACE TABLE {target} USING DELTA {RECEIPT_OPTION} PARTITIONED BY (bucket) "
         f"AS SELECT id + 1 AS id, CURRENT_DATE AS bucket FROM {source}"
@@ -121,3 +129,33 @@ def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, out
     assert raw.properties().apply("delta.lastUpdateVersion") == catalog_version
     features = execute(f"DESCRIBE DETAIL {target}").head().tableFeatures
     assert {"changeDataFeed", "deletionVectors"} <= set(features)
+
+
+def test_unregistered_first_replacement_is_not_run_again(spark, monkeypatch, tmp_path):
+    target = "default.receipt_" + uuid.uuid4().hex
+    execute = spark.sql
+    manager, handle = _session_manager()
+    handle._spark_session = spark
+    submitted = []
+
+    def inject(query, *args, **kwargs):
+        if not query.startswith("CREATE OR REPLACE"):
+            return execute(query, *args, **kwargs)
+        submitted.append(query)
+        execute(query)
+        location = execute(f"DESCRIBE DETAIL {target}").head().location.removeprefix("file:")
+        shutil.copytree(location, tmp_path / "committed")
+        execute(f"DROP TABLE {target}")
+        shutil.move(tmp_path / "committed", location)
+        raise _spark_failure(POST_COMMIT)
+
+    monkeypatch.setattr(spark, "sql", inject)
+    with pytest.raises(
+        DbtRuntimeError, match="committed to .* but is not registered.*not run again"
+    ):
+        manager.add_query(
+            f"CREATE OR REPLACE TABLE {target} USING DELTA {RECEIPT_OPTION} AS SELECT 1 AS id",
+            auto_begin=False,
+        )
+    assert len(submitted) == 1
+    assert not spark.catalog.tableExists(target)

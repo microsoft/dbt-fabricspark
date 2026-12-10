@@ -34,10 +34,12 @@ error that a rule above would retry:
   record, retrying those reads with jittered backoff up to the same attempt limit.
   - The latest commit carries the tag and the catalog matches it: the model
     succeeds without running the statement again.
-  - No commit carries the tag: the retry continues.
+  - No commit carries the tag: the retry continues. If the table is not
+    registered, a tagged commit at its default managed location fails the model.
   - The commit carries the tag but the catalog record is stale: if the analyzed
-    query, including views and subqueries, reads only other tables and runs no
-    user-defined code, the adapter runs **one** fresh full replacement with a new
+    query, including views and subqueries, reads only other Delta tables, by
+    Delta table ID rather than path, and runs no user-defined code, the adapter
+    runs **one** fresh full replacement with a new
     tag. It reads current source data and adds another Delta version and
     change-feed events.
   - A newer commit, unreadable history, a stale catalog after the fresh

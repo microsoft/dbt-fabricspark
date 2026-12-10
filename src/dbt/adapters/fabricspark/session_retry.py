@@ -4,18 +4,20 @@ from dbt_common.exceptions import DbtRuntimeError
 
 _SQL = "org.apache.spark.sql."
 _EXEC = _SQL + "execution.QueryExecution."
-_DATASET = _SQL + "classic.Dataset$."
-_SESSION = _SQL + "classic.SparkSession."
 _ACTIVE = _SQL + "SparkSession.withActive"
-_RESOLVE = _SQL + "catalyst.analysis.Analyzer$ResolveRelations$.resolveRelation"
+_RESOLVE = _SQL + "catalyst.analysis.Analyzer$ResolveRelations$."
 
 
 def initial_catalog_lookup(exc: Exception) -> bool:
     frames = _outer_frames(exc)
     try:
-        resolve = frames.index(_RESOLVE)
+        resolve = next(
+            i
+            for i, f in enumerate(frames)
+            if f.startswith(_RESOLVE) and f.endswith("resolveRelation")
+        )
         analyzed = frames.index(_EXEC + "analyzed", resolve)
-    except ValueError:
+    except (StopIteration, ValueError):
         return False
 
     lookup = frames[:resolve]
@@ -50,17 +52,22 @@ def initial_catalog_lookup(exc: Exception) -> bool:
 
     # A nested analyzer also calls assertAnalyzed. Its caller must be the driver's
     # top-level Dataset.ofRows -> SparkSession.sql, not a command or a second SQL call.
+    # Spark 4 moved both classes to the classic package.
     tail = frames[analyzed + 1 :]
-    if not (
+    return any(_driver_sql(tail, _SQL + package) for package in ("classic.", ""))
+
+
+def _driver_sql(tail: list[str], package: str) -> bool:
+    dataset, session = package + "Dataset$.", package + "SparkSession."
+    return (
         len(tail) >= 8
         and tail[0] == _EXEC + "assertAnalyzed"
-        and tail[1].startswith(_DATASET + "$anonfun$ofRows$")
-        and tail[2:4] == [_ACTIVE, _DATASET + "ofRows"]
-        and tail[4].startswith(_SESSION + "$anonfun$sql$")
-        and tail[5:7] == [_ACTIVE, _SESSION + "sql"]
-    ):
-        return False
-    return _has_gateway_sql_tail(tail[6:])
+        and tail[1].startswith(dataset + "$anonfun$ofRows$")
+        and tail[2:4] == [_ACTIVE, dataset + "ofRows"]
+        and tail[4].startswith(session + "$anonfun$sql$")
+        and tail[5:7] == [_ACTIVE, session + "sql"]
+        and _has_gateway_sql_tail(tail[6:], session + "sql")
+    )
 
 
 def _outer_frames(exc: Exception) -> list[str]:
@@ -82,12 +89,9 @@ def _outer_frames(exc: Exception) -> list[str]:
         return []
 
 
-def _has_gateway_sql_tail(frames: list[str]) -> bool:
-    try:
-        i = frames.index(_SESSION + "sql")
-    except ValueError:
-        return False
-    while i < len(frames) and frames[i] == _SESSION + "sql":
+def _has_gateway_sql_tail(frames: list[str], sql: str) -> bool:
+    i = 0
+    while i < len(frames) and frames[i] == sql:
         i += 1
     while i < len(frames) and frames[i].startswith(
         ("jdk.internal.reflect.", "sun.reflect.", "java.lang.reflect.")

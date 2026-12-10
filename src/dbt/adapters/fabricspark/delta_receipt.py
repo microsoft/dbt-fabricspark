@@ -14,7 +14,6 @@ _RTAS = "CREATE OR REPLACE TABLE AS SELECT"
 _SAFE_PACKAGES = (
     "org.apache.spark.sql.catalyst.expressions.",
     "org.apache.spark.sql.catalyst.plans.logical.",
-    "org.apache.spark.sql.catalyst.catalog.HiveTableRelation",
     "org.apache.spark.sql.execution.datasources.LogicalRelation",
 )
 _USER_CODE = re.compile(
@@ -129,9 +128,25 @@ class DeltaReceipt:
         try:
             spark.catalog.refreshTable(self.target)
         except AnalysisException as err:
-            if getattr(err, "getCondition", err.getErrorClass)() == "TABLE_OR_VIEW_NOT_FOUND":
-                return None
-            raise
+            if getattr(err, "getCondition", err.getErrorClass)() != "TABLE_OR_VIEW_NOT_FOUND":
+                raise
+            # A new table is committed to its managed location before it is registered.
+            state = spark._jsparkSession.sessionState()
+            try:
+                ident = state.sqlParser().parseTableIdentifier(self.target)
+            except Exception:
+                raise UnverifiedDeltaWrite(
+                    "The target is not registered and has no known location"
+                )
+            path = state.catalog().defaultTablePath(ident).toString()
+            delta = spark._jvm.io.delta.tables.DeltaTable
+            if delta.isDeltaTable(spark._jsparkSession, path) and self._versions(
+                spark, "delta." + _quoted(path)
+            ):
+                raise UnverifiedDeltaWrite(
+                    f"The replacement committed to {path} but is not registered"
+                )
+            return None
         head = self._head(spark, self.target)
         if head is None or head.userMetadata != self.token:
             if self._versions(spark, self.target):
@@ -148,11 +163,11 @@ class DeltaReceipt:
         ):
             raise UnverifiedDeltaWrite("The receipt is not the unique latest Delta commit")
         if stale:
-            unsafe = self._rerun_risk(spark, detail.location)
+            unsafe = self._rerun_risk(spark, detail)
             raise UnverifiedDeltaWrite(f"{stale}; {unsafe}") if unsafe else StaleCatalog(stale)
         return head.version
 
-    def _rerun_risk(self, spark: SparkSession, location: str) -> Optional[str]:
+    def _rerun_risk(self, spark: SparkSession, detail) -> Optional[str]:
         from py4j.protocol import Py4JError
 
         # A full rerun is only a fresh replacement when the analyzed query, including
@@ -169,18 +184,16 @@ class DeltaReceipt:
             return "the query may run user code or read an unsupported source"
         plans = [plan] + _seq(plan.subqueriesAll())
         for leaf in (leaf for p in plans for leaf in _seq(p.collectLeaves())):
-            kind = leaf.getClass().getSimpleName()
-            if kind == "LogicalRelation":
-                try:
-                    roots = leaf.relation().location().rootPaths()
-                except Py4JError:
-                    return "the query may run user code or read an unsupported source"
-                paths = [p.toString() for p in _seq(roots)]
-            elif kind == "HiveTableRelation":
-                paths = [leaf.tableMeta().location().toString()]
-            else:
+            if leaf.getClass().getSimpleName() != "LogicalRelation":
                 continue
-            if location.rstrip("/") in (path.rstrip("/") for path in paths):
+            # Paths can alias the target, so compare the Delta table id of each file source.
+            try:
+                index = leaf.relation().location()
+                paths = [p.toString().rstrip("/") for p in _seq(index.rootPaths())]
+                table_id = index.metadata().id()
+            except Py4JError:
+                return "the query may run user code or read an unsupported source"
+            if table_id == detail.id or detail.location.rstrip("/") in paths:
                 return "the query reads the target"
         return None
 

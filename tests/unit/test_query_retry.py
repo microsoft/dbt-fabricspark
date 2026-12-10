@@ -188,6 +188,24 @@ DRIVER_ANALYSIS = [
     "java.lang.reflect.Method.invoke",
     "py4j.reflection.MethodInvoker.invoke",
 ]
+SPARK_35_ANALYSIS = [
+    "org.apache.spark.sql.catalyst.analysis.Analyzer$ResolveRelations$.$anonfun$resolveRelation$3",
+    "org.apache.spark.sql.catalyst.analysis.Analyzer$ResolveRelations$."
+    "org$apache$spark$sql$catalyst$analysis$Analyzer$ResolveRelations$$resolveRelation",
+    "org.apache.spark.sql.execution.QueryExecution.analyzed$lzycompute",
+    "org.apache.spark.sql.execution.QueryExecution.analyzed",
+    "org.apache.spark.sql.execution.QueryExecution.assertAnalyzed",
+    "org.apache.spark.sql.Dataset$.$anonfun$ofRows$2",
+    "org.apache.spark.sql.SparkSession.withActive",
+    "org.apache.spark.sql.Dataset$.ofRows",
+    "org.apache.spark.sql.SparkSession.$anonfun$sql$1",
+    "org.apache.spark.sql.SparkSession.withActive",
+    "org.apache.spark.sql.SparkSession.sql",
+    "org.apache.spark.sql.SparkSession.sql",
+    "jdk.internal.reflect.NativeMethodAccessorImpl.invoke0",
+    "java.lang.reflect.Method.invoke",
+    "py4j.reflection.MethodInvoker.invoke",
+]
 PATH_READ = ["example.AzureStorageHandler.listPaths", "example.OnelakeExternalCatalog.getTable"]
 ARTIFACT_READ = [
     "example.UserContextOnelakePbiObjectsResolver.getArtifact",
@@ -226,6 +244,8 @@ def _spark_failure(frames, message="catalog request timed out"):
     [
         (PATH_READ + DRIVER_ANALYSIS, True),
         (ARTIFACT_READ + ["example.Analysis.resolve"] * 450 + DRIVER_ANALYSIS, True),
+        (PATH_READ + SPARK_35_ANALYSIS, True),
+        (PATH_READ + DRIVER_ANALYSIS[:5] + SPARK_35_ANALYSIS[7:], False),
         (PATH_READ, False),
         (DRIVER_ANALYSIS, False),
         (PATH_READ + DRIVER_ANALYSIS[:-1] + ["example.Command.run"], False),

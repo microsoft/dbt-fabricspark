@@ -482,7 +482,7 @@ class LivyCursor:
         # for the server-side interpreter, so ordinary /* ... */ comments are
         # stripped here, preserving /*+ ... */ optimizer hints. Escaping is unnecessary
         # because submission uses POST JSON, not URL encoding.
-        code = re.sub(r"\s*/\*(?!\+)(.|\n)*?\*/\s*", "\n", sql, flags=re.DOTALL).strip()
+        code = re.sub(r"\s*/\*(?!\+).*?\*/\s*", "\n", sql, flags=re.DOTALL).strip()
         return code
 
     def _getLivyResult(self, res_obj) -> Response:

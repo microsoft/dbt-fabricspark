@@ -479,10 +479,10 @@ class LivyCursor:
 
     def _getLivySQL(self, sql) -> str:
         # The Livy SQL submit path interpolates this string into a code block
-        # for the server-side interpreter, so embedded /* ... */ comments are
-        # stripped here before submission. Client-side escaping is unnecessary
+        # for the server-side interpreter, so ordinary /* ... */ comments are
+        # stripped here, preserving /*+ ... */ optimizer hints. Escaping is unnecessary
         # because submission uses POST JSON, not URL encoding.
-        code = re.sub(r"\s*/\*(.|\n)*?\*/\s*", "\n", sql, flags=re.DOTALL).strip()
+        code = re.sub(r"\s*/\*(?!\+)(.|\n)*?\*/\s*", "\n", sql, flags=re.DOTALL).strip()
         return code
 
     def _getLivyResult(self, res_obj) -> Response:

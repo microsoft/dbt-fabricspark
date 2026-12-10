@@ -270,7 +270,7 @@ def _session_manager():
 def session(monkeypatch):
     manager, handle = _session_manager()
     spark = handle._spark_session
-    receipt = DeltaReceipt(TAGGED, "`target`", [], "first", True)
+    receipt = DeltaReceipt(TAGGED, "`target`", [], "first")
     monkeypatch.setattr(DeltaReceipt, "prepare", lambda spark, sql: (receipt.sql, receipt))
     tokens = iter(["second", "third"])
     monkeypatch.setattr("dbt.adapters.fabricspark.delta_receipt._token", lambda: next(tokens))
@@ -344,18 +344,9 @@ def test_uncommitted_write_uses_the_configured_retry(session):
     session.sleep.assert_called_once_with(30.0)
 
 
-@pytest.mark.parametrize(
-    "outcome, rerunnable",
-    [(UnverifiedDeltaWrite("newer commit"), True), (StaleCatalog("catalog is stale"), False)],
-)
-def test_unattributable_write_is_not_run_again(session, monkeypatch, outcome, rerunnable):
-    monkeypatch.setattr(
-        DeltaReceipt,
-        "prepare",
-        lambda spark, sql: (TAGGED, DeltaReceipt(TAGGED, "`target`", [], "first", rerunnable)),
-    )
-    session.verify.side_effect = outcome
-    with pytest.raises(DbtRuntimeError, match=f"{outcome}.*not run again"):
+def test_unattributable_write_is_not_run_again(session):
+    session.verify.side_effect = UnverifiedDeltaWrite("newer commit")
+    with pytest.raises(DbtRuntimeError, match="newer commit.*not run again"):
         _run(session, [_spark_failure(POST_COMMIT)])
     assert session.sql == [TAGGED]
 

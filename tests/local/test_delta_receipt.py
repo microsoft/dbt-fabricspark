@@ -43,7 +43,9 @@ OUTCOMES = {
     "converged": (3, 1, "1", None),
     "stale_catalog": (4, 2, "2", None),
     "stale_again": (4, 2, "0", "not run again"),
-    "self_reference": (3, 1, "0", "not run again"),
+    "self_reference": (3, 1, "0", "reads the target.*not run again"),
+    "target_view": (3, 1, "0", "reads the target.*not run again"),
+    "udf_view": (3, 1, "0", "user code.*not run again"),
     "unrelated_commit": (3, 2, "1", "newer Delta commit"),
     "unreadable": (3, 1, "1", "unreadable"),
 }
@@ -58,7 +60,12 @@ def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, out
         f"CREATE TABLE {target} USING DELTA PARTITIONED BY (bucket) "
         "AS SELECT 0 AS id, CURRENT_DATE AS bucket"
     )
-    source = target if outcome == "self_reference" else "VALUES (1) AS source(id)"
+    reads = target if outcome == "target_view" else f"{target}_source"
+    execute(f"CREATE TABLE {target}_source USING DELTA AS SELECT 1 AS id")
+    execute(f"CREATE VIEW {target}_view AS SELECT id FROM {reads}")
+    spark.udf.register("same", lambda value: value, "int")
+    execute(f"CREATE OR REPLACE TEMP VIEW udf_source AS SELECT same(id) AS id FROM {reads}")
+    source = {"self_reference": target, "udf_view": "udf_source"}.get(outcome, f"{target}_view")
     sql = (
         f"CREATE OR REPLACE TABLE {target} USING DELTA {RECEIPT_OPTION} PARTITIONED BY (bucket) "
         f"AS SELECT id + 1 AS id, CURRENT_DATE AS bucket FROM {source}"

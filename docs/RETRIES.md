@@ -35,10 +35,11 @@ error that a rule above would retry:
   - The latest commit carries the tag and the catalog matches it: the model
     succeeds without running the statement again.
   - No commit carries the tag: the retry continues.
-  - The commit carries the tag but the catalog record is stale: if the query
-    reads only other tables with built-in functions, the adapter runs **one**
-    fresh full replacement with a new tag. It reads current source data and
-    adds another Delta version and change-feed events.
+  - The commit carries the tag but the catalog record is stale: if the analyzed
+    query, including views and subqueries, reads only other tables and runs no
+    user-defined code, the adapter runs **one** fresh full replacement with a new
+    tag. It reads current source data and adds another Delta version and
+    change-feed events.
   - A newer commit, unreadable history, a stale catalog after the fresh
     replacement, or a query that cannot safely run again fails the model
     without resubmitting the statement.

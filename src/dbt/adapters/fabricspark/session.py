@@ -418,7 +418,7 @@ class SessionConnectionWrapper(FabricSparkConnectionWrapper):
             try:
                 version = self._probe_delta_replace(receipt, error, limit, backoff)
             except StaleCatalog as stale:
-                if rebuilt or not receipt.rerunnable:
+                if rebuilt:
                     raise _unknown_outcome(error, str(stale)) from error
                 receipt, rebuilt = receipt.renew(), True
                 logger.warning(f"{stale} for {receipt.target}; running one fresh full replacement")

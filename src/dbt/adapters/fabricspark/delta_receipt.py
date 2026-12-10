@@ -11,6 +11,16 @@ if TYPE_CHECKING:
 
 RECEIPT_OPTION = "OPTIONS ('userMetadata' '__dbt_fabricspark_delta_receipt__')"
 _RTAS = "CREATE OR REPLACE TABLE AS SELECT"
+_SAFE_PACKAGES = (
+    "org.apache.spark.sql.catalyst.expressions.",
+    "org.apache.spark.sql.catalyst.plans.logical.",
+    "org.apache.spark.sql.catalyst.catalog.HiveTableRelation",
+    "org.apache.spark.sql.execution.datasources.LogicalRelation",
+)
+_USER_CODE = re.compile(
+    r"\.objects\.|UDF|Reflect|Script|Python|Pandas|Arrow|InR$|ToObject|TypedFilter"
+    r"|AppendColumns|MapGroups|CoGroup|MapPartitions|MapElements|WithState"
+)
 
 
 class UnverifiedDeltaWrite(Exception):
@@ -29,13 +39,16 @@ def _token() -> str:
     return f"dbt-fabricspark:{uuid.uuid4().hex}"
 
 
+def _seq(values) -> list:
+    return [values.apply(i) for i in range(values.size())]
+
+
 @dataclass(frozen=True)
 class DeltaReceipt:
     sql: str
     target: str
     partitions: list[str]
     token: str
-    rerunnable: bool
 
     @classmethod
     def prepare(cls, spark: SparkSession, sql: str) -> tuple[str, Optional[DeltaReceipt]]:
@@ -49,7 +62,6 @@ class DeltaReceipt:
     def _parse(cls, spark: SparkSession, sql: str) -> Optional[DeltaReceipt]:
         if spark.conf.get("spark.databricks.delta.commitInfo.userMetadata", None):
             return None
-        jvm = spark._jvm
         plan = spark._jsparkSession.sessionState().sqlParser().parsePlan(sql)
         if not (
             plan.getClass().getName()
@@ -81,30 +93,12 @@ class DeltaReceipt:
             if transform.name() != "identity" or len(fields) != 1:
                 return None
             partitions.append(fields[0])
-
-        # A full rerun is only a fresh replacement when the query cannot read the target
-        # or call code with side effects.
-        query = plan.query().treeString()
-        builtin = jvm.org.apache.spark.sql.catalyst.analysis.FunctionRegistry.builtin()
-        identifier = jvm.org.apache.spark.sql.catalyst.FunctionIdentifier
-        rerunnable = (
-            "ScriptTransformation" not in query
-            and all(
-                relation.split(", ")[-1].lower() != names[-1].lower()
-                for relation in re.findall(r"UnresolvedRelation \[([^\]]*)\]", query)
-            )
-            and all(
-                builtin.functionExists(identifier.apply(name))
-                for name in set(re.findall(r"'([\w.]+)\(", query))
-            )
-        )
         token = _token()
         return cls(
             sql.replace(RECEIPT_OPTION, f"OPTIONS ('userMetadata' '{token}')"),
             ".".join(_quoted(name) for name in names),
             partitions,
             token,
-            rerunnable,
         )
 
     def renew(self) -> DeltaReceipt:
@@ -154,8 +148,41 @@ class DeltaReceipt:
         ):
             raise UnverifiedDeltaWrite("The receipt is not the unique latest Delta commit")
         if stale:
-            raise StaleCatalog(stale)
+            unsafe = self._rerun_risk(spark, detail.location)
+            raise UnverifiedDeltaWrite(f"{stale}; {unsafe}") if unsafe else StaleCatalog(stale)
         return head.version
+
+    def _rerun_risk(self, spark: SparkSession, location: str) -> Optional[str]:
+        from py4j.protocol import Py4JError
+
+        # A full rerun is only a fresh replacement when the analyzed query, including
+        # views and subqueries, cannot read the target or run user code.
+        state = spark._jsparkSession.sessionState()
+        mode = spark._jvm.org.apache.spark.sql.execution.CommandExecutionMode.ALL()
+        query = state.sqlParser().parsePlan(self.sql).query()
+        plan = state.executePlan(query, mode).analyzed()
+        try:
+            classes = set(re.findall(r'"class":"([^"]+)"', plan.toJSON()))
+        except Exception:
+            return "the query plan could not be inspected"
+        if any(not name.startswith(_SAFE_PACKAGES) or _USER_CODE.search(name) for name in classes):
+            return "the query may run user code or read an unsupported source"
+        plans = [plan] + _seq(plan.subqueriesAll())
+        for leaf in (leaf for p in plans for leaf in _seq(p.collectLeaves())):
+            kind = leaf.getClass().getSimpleName()
+            if kind == "LogicalRelation":
+                try:
+                    roots = leaf.relation().location().rootPaths()
+                except Py4JError:
+                    return "the query may run user code or read an unsupported source"
+                paths = [p.toString() for p in _seq(roots)]
+            elif kind == "HiveTableRelation":
+                paths = [leaf.tableMeta().location().toString()]
+            else:
+                continue
+            if location.rstrip("/") in (path.rstrip("/") for path in paths):
+                return "the query reads the target"
+        return None
 
     def _mismatch(self, spark: SparkSession, head, detail) -> Optional[str]:
         params = head.operationParameters

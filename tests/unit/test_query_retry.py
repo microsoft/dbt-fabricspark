@@ -6,9 +6,15 @@ import pytest
 from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
 
 from dbt.adapters.fabricspark.connections import FabricSparkConnectionManager
-from dbt.adapters.fabricspark.delta_receipt import RECEIPT_OPTION, DeltaReceipt
+from dbt.adapters.fabricspark.delta_receipt import (
+    RECEIPT_OPTION,
+    DeltaReceipt,
+    StaleCatalog,
+    UnverifiedDeltaWrite,
+)
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.session import SessionConnection, SessionConnectionWrapper
+from dbt.adapters.fabricspark.session_retry import initial_catalog_lookup
 
 CATALOG_SERVER_BUSY = """
 com.azure.storage.blob.models.BlobStorageException: Status code 503
@@ -166,8 +172,9 @@ def test_generic_retry_honours_connect_retries_as_retry_count() -> None:
     sleep.assert_called_once_with(5)
 
 
-CTAS = "/* dbt */ create or replace table target using delta as select 1 as id"
-OPTED_IN_CTAS = CTAS.replace("using delta", f"using delta {RECEIPT_OPTION}")
+CTAS = "create or replace table target using delta {option} as select 1 as id"
+TAGGED = CTAS.format(option="OPTIONS ('userMetadata' 'first')")
+POLICY = MessageRetryPolicy(("timed out",), 2, 30, 60)
 DRIVER_ANALYSIS = [
     "org.apache.spark.sql.catalyst.analysis.Analyzer$ResolveRelations$.resolveRelation",
     "org.apache.spark.sql.execution.QueryExecution.analyzed",
@@ -186,6 +193,13 @@ ARTIFACT_READ = [
     "example.UserContextOnelakePbiObjectsResolver.getArtifact",
     "example.OnelakeExternalCatalog.databaseExists",
 ]
+POST_COMMIT = [
+    "example.FabricCatalog.getSchema",
+    "org.apache.spark.sql.catalyst.catalog.SessionCatalog.requireDbExists",
+    "org.apache.spark.sql.catalyst.catalog.SessionCatalog.alterTable",
+    "org.apache.spark.sql.delta.hooks.UpdateCatalog$.replaceTable",
+    "org.apache.spark.sql.delta.commands.CreateDeltaTableCommand.runPostCommitUpdates",
+] + DRIVER_ANALYSIS[3:]
 
 
 def _spark_failure(frames, message="catalog request timed out"):
@@ -207,140 +221,180 @@ def _spark_failure(frames, message="catalog request timed out"):
     return SparkError(message, throwable)
 
 
-def _session_manager(policy=None):
-    handle = object.__new__(SessionConnection)
-    handle._fail_fast_cancelled = threading.Event()
-    handle._analysis_error = ArithmeticError
-    spark = handle._spark_session = mock.Mock()
-    manager = _manager(None, policy=policy, connect_retries=8, retry_all=True)
-    conn = manager.get_thread_connection()
-    conn.credentials.method = "session"
-    conn.handle = SessionConnectionWrapper(handle)
-    return manager, handle, spark
-
-
-@pytest.fixture
-def tagged_sql(monkeypatch):
-    receipt = DeltaReceipt("`target`", [], "test-token")
-    tagged = OPTED_IN_CTAS.replace("__dbt_fabricspark_delta_receipt__", receipt.token)
-    monkeypatch.setattr(DeltaReceipt, "prepare", lambda spark, sql: (tagged, receipt))
-    return tagged
-
-
-def test_unopted_session_replace_retains_configured_post_commit_retry():
-    policy = MessageRetryPolicy(("UpdateCatalog$.replaceTable",), 2, 30, 60)
-    manager, handle, spark = _session_manager(policy=policy)
-    frames = [
-        "example.UpdateCatalog$.replaceTable",
-        "example.CreateDeltaTableCommand.runPostCommitUpdates",
-    ]
-    message = "catalog timed out" + "".join(f"\nat {frame}(X:1)" for frame in frames)
-    spark.sql.side_effect = [_spark_failure(frames, message), mock.Mock()]
-    with mock.patch.object(handle, "wait_for_retry") as wait:
-        manager.add_query(CTAS)
-    assert spark.sql.call_args_list == [mock.call(CTAS), mock.call(CTAS)]
-    wait.assert_called_once_with(30.0)
-    spark._jsparkSession.sessionState.assert_not_called()
-
-
-@pytest.mark.parametrize("safe_attempts", [0, 2])
-def test_catalog_write_outcome_is_checked_even_on_last_attempt(safe_attempts, tagged_sql):
-    policy = MessageRetryPolicy(("timed out",), 2, 4, 6)
-    manager, handle, spark = _session_manager(policy=policy)
-    failures = iter(
-        [
-            _spark_failure(PATH_READ + DRIVER_ANALYSIS),
-            _spark_failure(
-                ARTIFACT_READ + ["example.Analysis.resolve"] * 450 + DRIVER_ANALYSIS,
-                "java.util.concurrent.CompletionException: ConnectionPoolTimeoutException",
-            ),
-        ][:safe_attempts]
-    )
-    history = ["unrelated previous writer"]
-
-    def execute(sql):
-        assert sql == tagged_sql
-        analysis_error = next(failures, None)
-        if analysis_error:
-            raise analysis_error
-        history.append("this write")
-        raise _spark_failure(
-            ARTIFACT_READ + ["example.CreateDeltaTableCommand.runPostCommitUpdates"]
-        )
-
-    spark.sql.side_effect = execute
-    with mock.patch.object(handle, "wait_for_retry") as wait:
-        with pytest.raises(DbtRuntimeError, match="not replayed.*Delta history"):
-            manager.add_query(OPTED_IN_CTAS, retryable_exceptions=(Exception,))
-
-    assert history == ["unrelated previous writer", "this write"]
-    assert spark.sql.call_count == safe_attempts + 1
-    assert wait.call_count == safe_attempts
-    if safe_attempts:
-        first, second = (call.args[0] for call in wait.call_args_list)
-        assert 2 <= first <= 4 and 3 <= second <= 6
-
-
 @pytest.mark.parametrize(
-    "frames",
+    "frames, expected",
     [
-        PATH_READ,
-        DRIVER_ANALYSIS,
-        PATH_READ + DRIVER_ANALYSIS[:-1] + ["example.Command.run"],
-        PATH_READ + ["example.UpdateCatalog.updateSchema"] + DRIVER_ANALYSIS,
+        (PATH_READ + DRIVER_ANALYSIS, True),
+        (ARTIFACT_READ + ["example.Analysis.resolve"] * 450 + DRIVER_ANALYSIS, True),
+        (PATH_READ, False),
+        (DRIVER_ANALYSIS, False),
+        (PATH_READ + DRIVER_ANALYSIS[:-1] + ["example.Command.run"], False),
+        (PATH_READ + ["example.UpdateCatalog.updateSchema"] + DRIVER_ANALYSIS, False),
+        (POST_COMMIT, False),
     ],
 )
-def test_unproven_opted_in_replace_never_reaches_fallbacks(frames, tagged_sql):
-    manager, handle, spark = _session_manager()
-    spark.sql.side_effect = _spark_failure(frames)
-    with mock.patch.object(handle, "wait_for_retry") as wait:
-        with pytest.raises(DbtRuntimeError, match="not replayed"):
-            manager.add_query(OPTED_IN_CTAS, retryable_exceptions=(Exception,))
-    spark.sql.assert_called_once_with(tagged_sql)
-    wait.assert_not_called()
+def test_initial_catalog_lookup_requires_the_driver_analysis_stack(frames, expected):
+    assert initial_catalog_lookup(_spark_failure(frames)) is expected
 
 
-def test_cancellation_during_catalog_backoff_does_not_restart_sql(tagged_sql):
-    manager, handle, spark = _session_manager()
-    spark.sql.side_effect = _spark_failure(PATH_READ + DRIVER_ANALYSIS)
-
-    def cancel(_):
-        handle.mark_fail_fast_cancelled()
-        return True
-
-    with mock.patch.object(handle._fail_fast_cancelled, "wait", side_effect=cancel):
-        with pytest.raises(DbtRuntimeError, match="cancelled"):
-            manager.add_query(OPTED_IN_CTAS)
-    spark.sql.assert_called_once_with(tagged_sql)
-
-
-def test_initial_catalog_failure_can_retry_to_success(tagged_sql):
-    manager, handle, spark = _session_manager()
-    spark.sql.side_effect = [_spark_failure(ARTIFACT_READ + DRIVER_ANALYSIS), mock.Mock()]
-    with mock.patch.object(handle, "wait_for_retry") as wait:
-        manager.add_query(OPTED_IN_CTAS)
-    assert spark.sql.call_args_list == [mock.call(tagged_sql)] * 2
-    wait.assert_called_once()
-
-
-def test_nested_cause_is_not_evidence_of_the_outer_write_phase(tagged_sql):
-    manager, handle, spark = _session_manager()
-    exc = _spark_failure([], "catalog unavailable\n" + "\n".join(PATH_READ + DRIVER_ANALYSIS))
+def test_nested_cause_is_not_evidence_of_initial_lookup():
+    exc = _spark_failure([], "\n".join(PATH_READ + DRIVER_ANALYSIS))
     exc.java_exception.getCause.return_value = _spark_failure(
         PATH_READ + DRIVER_ANALYSIS
     ).java_exception
-    spark.sql.side_effect = exc
-    with mock.patch.object(handle, "wait_for_retry") as wait:
-        with pytest.raises(DbtRuntimeError, match="not replayed.*catalog unavailable"):
-            manager.add_query(OPTED_IN_CTAS)
-    spark.sql.assert_called_once_with(tagged_sql)
-    wait.assert_not_called()
+    assert not initial_catalog_lookup(exc)
 
 
-def test_catalog_read_retains_generic_retry():
-    manager, handle, spark = _session_manager()
-    spark.sql.side_effect = [RuntimeError("catalog timeout"), mock.Mock()]
-    with mock.patch.object(handle, "wait_for_retry") as wait:
-        manager.add_query("describe table target")
-    assert spark.sql.call_count == 2
-    wait.assert_called_once_with(5)
+def test_ineligible_receipt_option_is_removed():
+    spark = mock.Mock()
+    spark.conf.get.side_effect = RuntimeError("unavailable")
+    assert DeltaReceipt.prepare(spark, CTAS.format(option=RECEIPT_OPTION)) == (
+        CTAS.format(option=""),
+        None,
+    )
+
+
+def _session_manager():
+    handle = object.__new__(SessionConnection)
+    handle._fail_fast_cancelled = threading.Event()
+    handle._analysis_error = ArithmeticError
+    handle._spark_session = mock.Mock()
+    manager = _manager(None, policy=POLICY, connect_retries=8)
+    conn = manager.get_thread_connection()
+    conn.credentials.method = "session"
+    conn.handle = SessionConnectionWrapper(handle)
+    return manager, handle
+
+
+@pytest.fixture
+def session(monkeypatch):
+    manager, handle = _session_manager()
+    spark = handle._spark_session
+    receipt = DeltaReceipt(TAGGED, "`target`", [], "first", True)
+    monkeypatch.setattr(DeltaReceipt, "prepare", lambda spark, sql: (receipt.sql, receipt))
+    tokens = iter(["second", "third"])
+    monkeypatch.setattr("dbt.adapters.fabricspark.delta_receipt._token", lambda: next(tokens))
+    verify = mock.Mock()
+    monkeypatch.setattr(DeltaReceipt, "verify", lambda self, spark: verify(self.token))
+    return SimpleNamespace(manager=manager, handle=handle, spark=spark, verify=verify)
+
+
+def _run(session, failures):
+    session.spark.sql.side_effect = failures
+    with mock.patch("dbt.adapters.fabricspark.connections.time.sleep") as sleep:
+        with mock.patch.object(session.handle, "wait_for_retry") as wait:
+            try:
+                session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
+            finally:
+                session.sleep, session.wait = sleep, wait
+                session.sql = [call.args[0] for call in session.spark.sql.call_args_list]
+
+
+INCIDENT = [
+    _spark_failure(PATH_READ + DRIVER_ANALYSIS),
+    _spark_failure(
+        ARTIFACT_READ + ["example.Analysis.resolve"] * 450 + DRIVER_ANALYSIS,
+        "java.util.concurrent.CompletionException: catalog request timed out",
+    ),
+    _spark_failure(POST_COMMIT),
+]
+
+
+def test_incident_with_converged_catalog_is_not_run_again(session):
+    session.verify.return_value = 7
+    _run(session, INCIDENT + [AssertionError("not run again")])
+    assert session.sql == [TAGGED] * 3
+    assert session.sleep.call_args_list == [mock.call(30.0), mock.call(60.0)]
+    session.verify.assert_called_once_with("first")
+
+
+def test_incident_with_stale_catalog_runs_one_fresh_replacement(session):
+    session.verify.side_effect = [StaleCatalog("catalog is stale")]
+    _run(session, INCIDENT + [mock.Mock()])
+    assert session.sql == [TAGGED] * 3 + [TAGGED.replace("first", "second")]
+
+
+@pytest.mark.parametrize(
+    "outcome, error",
+    [
+        (None, "rebuild timed out"),
+        (StaleCatalog("still stale"), "still stale.*not run again"),
+        (UnverifiedDeltaWrite("newer commit"), "newer commit.*not run again"),
+    ],
+)
+def test_failed_fresh_replacement_is_not_retried(session, outcome, error):
+    session.verify.side_effect = [StaleCatalog("catalog is stale"), outcome]
+    rebuild = _spark_failure(POST_COMMIT, "rebuild timed out")
+    with pytest.raises(Exception, match=error):
+        _run(session, [_spark_failure(POST_COMMIT), rebuild, AssertionError("no third run")])
+    assert session.sql == [TAGGED, TAGGED.replace("first", "second")]
+    assert [call.args[0] for call in session.verify.call_args_list] == ["first", "second"]
+
+
+def test_verified_fresh_replacement_succeeds(session):
+    session.verify.side_effect = [StaleCatalog("catalog is stale"), 9]
+    _run(session, [_spark_failure(POST_COMMIT), _spark_failure(POST_COMMIT)])
+    assert session.sql == [TAGGED, TAGGED.replace("first", "second")]
+
+
+def test_uncommitted_write_uses_the_configured_retry(session):
+    session.verify.return_value = None
+    _run(session, [_spark_failure(POST_COMMIT), mock.Mock()])
+    assert session.sql == [TAGGED] * 2
+    session.sleep.assert_called_once_with(30.0)
+
+
+@pytest.mark.parametrize(
+    "outcome, rerunnable",
+    [(UnverifiedDeltaWrite("newer commit"), True), (StaleCatalog("catalog is stale"), False)],
+)
+def test_unattributable_write_is_not_run_again(session, monkeypatch, outcome, rerunnable):
+    monkeypatch.setattr(
+        DeltaReceipt,
+        "prepare",
+        lambda spark, sql: (TAGGED, DeltaReceipt(TAGGED, "`target`", [], "first", rerunnable)),
+    )
+    session.verify.side_effect = outcome
+    with pytest.raises(DbtRuntimeError, match=f"{outcome}.*not run again"):
+        _run(session, [_spark_failure(POST_COMMIT)])
+    assert session.sql == [TAGGED]
+
+
+def test_unreadable_history_fails_after_bounded_jittered_probes(session):
+    from py4j.protocol import Py4JError
+
+    session.verify.side_effect = Py4JError("history timed out")
+    with pytest.raises(DbtRuntimeError, match="unreadable: history timed out.*not run again"):
+        _run(session, [_spark_failure(POST_COMMIT)])
+    assert session.sql == [TAGGED]
+    assert session.verify.call_count == 3
+    first, second = (call.args[0] for call in session.wait.call_args_list)
+    assert 15 <= first <= 30 and 30 <= second <= 60
+
+
+def test_cancellation_during_probe_backoff_does_not_rerun(session):
+    session.verify.side_effect = OSError("history timed out")
+    session.spark.sql.side_effect = [_spark_failure(POST_COMMIT)]
+    session.handle._fail_fast_cancelled.wait = mock.Mock(
+        side_effect=lambda _: session.handle._fail_fast_cancelled.set() or True
+    )
+    with pytest.raises(DbtRuntimeError, match="cancelled"):
+        session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
+    session.spark.sql.assert_called_once_with(TAGGED)
+    session.verify.assert_called_once_with("first")
+
+
+def test_ineligible_error_is_raised_without_probing(session):
+    with pytest.raises(Exception, match="syntax"):
+        _run(session, [_spark_failure(POST_COMMIT, "syntax error")])
+    session.verify.assert_not_called()
+
+
+def test_unmarked_session_replace_keeps_configured_retry(session, monkeypatch):
+    monkeypatch.undo()
+    session.spark.sql.side_effect = [_spark_failure(POST_COMMIT), mock.Mock()]
+    with mock.patch("dbt.adapters.fabricspark.connections.time.sleep") as sleep:
+        session.manager.add_query(CTAS.format(option=""), auto_begin=False)
+    assert session.spark.sql.call_count == 2
+    sleep.assert_called_once_with(30.0)
+    session.spark._jsparkSession.sessionState.assert_not_called()

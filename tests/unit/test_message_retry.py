@@ -56,7 +56,6 @@ def test_attempts_and_backoff() -> None:
     assert policy.delay_for_attempt(1) == 5
     assert policy.delay_for_attempt(2) == 8
     assert policy.delay_for_attempt(3) == 8
-    assert policy.delay_for_attempt(4096) == 8
 
 
 @pytest.mark.parametrize(

@@ -78,10 +78,8 @@ def _outer_frames(exc: Exception) -> list[str]:
         return []
     try:
         return [f"{f.getClassName()}.{f.getMethodName()}" for f in origin.getStackTrace()]
-    except (Py4JError, OSError) as diagnostic:
-        raise unknown_write_outcome(
-            exc, f"Could not inspect the JVM stack: {diagnostic}. "
-        ) from exc
+    except (Py4JError, OSError):
+        return []
 
 
 def _has_gateway_sql_tail(frames: list[str]) -> bool:
@@ -96,24 +94,3 @@ def _has_gateway_sql_tail(frames: list[str]) -> bool:
     ):
         i += 1
     return i < len(frames) and frames[i] == "py4j.reflection.MethodInvoker.invoke"
-
-
-def post_commit_catalog_timeout(exc: Exception) -> bool:
-    if not any(term in str(exc).lower() for term in ("timeout", "timed out")):
-        return False
-    frames = _outer_frames(exc)
-    for i, frame in enumerate(frames):
-        if frame.endswith(".CreateDeltaTableCommand.runPostCommitUpdates"):
-            return any(
-                f.endswith((".UpdateCatalog$.replaceTable", ".UpdateCatalog.updateSchema"))
-                for f in frames[:i]
-            )
-    return False
-
-
-def unknown_write_outcome(exc: Exception, detail: str = "") -> DbtRuntimeError:
-    return DbtRuntimeError(
-        f"{detail}Statement was not replayed because it may already have committed. "
-        "Inspect the target's Delta history and catalog metadata "
-        f"before rerunning. Original error: {exc}"
-    )

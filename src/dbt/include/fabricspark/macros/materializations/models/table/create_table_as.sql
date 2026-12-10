@@ -14,10 +14,7 @@
         {%- set compiled_code = get_select_subquery(compiled_code) %}
       {% endif %}
       {{ file_format_clause() }}
-      {% if config.get('verify_delta_replace', false) %}
-        {% if config.get('materialized') != 'table' or not adapter.is_session_method() or config.get('file_format') != 'delta' or config.get('options') %}
-          {{ exceptions.raise_compiler_error("verify_delta_replace requires a session-mode Delta table model with no custom OPTIONS") }}
-        {% endif %}
+      {% if config.get('materialized') == 'table' and config.get('file_format') == 'delta' and config.get('options') is none and adapter.is_session_method() %}
         OPTIONS ('userMetadata' '__dbt_fabricspark_delta_receipt__')
       {% else %}
         {{ options_clause() }}

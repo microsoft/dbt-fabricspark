@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Session-mode managed Delta table models can opt into [verified replacement recovery](docs/RETRIES.md)
-  without replaying a committed write. Models without the opt-in keep their existing retry policy.
+- Session-mode Delta table models check Delta history before retrying a failed replacement, so a
+  committed write is not replayed. See [retries](docs/RETRIES.md).
 
 ## v1.13.16
 

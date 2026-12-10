@@ -1,4 +1,6 @@
+import time
 import uuid
+from unittest import mock
 
 import pytest
 from dbt_common.exceptions import DbtRuntimeError
@@ -9,6 +11,7 @@ from tests.unit.test_query_retry import (
     ARTIFACT_READ,
     DRIVER_ANALYSIS,
     PATH_READ,
+    POST_COMMIT,
     _session_manager,
     _spark_failure,
 )
@@ -26,78 +29,88 @@ def spark(tmp_path_factory):
         )
         .config("spark.sql.warehouse.dir", str(tmp_path_factory.mktemp("warehouse")))
         .config("spark.databricks.delta.snapshotPartitions", "1")
-        .config("spark.databricks.delta.properties.defaults.enableChangeDataFeed", "true")
         .config("spark.databricks.delta.catalog.update.enabled", "true")
+        .config("spark.databricks.delta.properties.defaults.enableChangeDataFeed", "true")
+        .config("spark.databricks.delta.properties.defaults.enableDeletionVectors", "true")
         .getOrCreate()
     )
     yield session
     session.stop()
 
 
-@pytest.mark.parametrize(
-    "outcome", ["verified", "stale_catalog", "unrelated_commit", "reused_receipt", "unavailable"]
-)
+# outcome: (submissions, head version, catalog version, error)
+OUTCOMES = {
+    "converged": (3, 1, "1", None),
+    "stale_catalog": (4, 2, "2", None),
+    "stale_again": (4, 2, "0", "not run again"),
+    "self_reference": (3, 1, "0", "not run again"),
+    "unrelated_commit": (3, 2, "1", "newer Delta commit"),
+    "unreadable": (3, 1, "1", "unreadable"),
+}
+
+
+@pytest.mark.parametrize("outcome", OUTCOMES)
 def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, outcome):
+    submissions, head_version, catalog_version, error = OUTCOMES[outcome]
     target = "default.receipt_" + uuid.uuid4().hex
-    sql = f"CREATE OR REPLACE TABLE {target} USING DELTA {{option}} PARTITIONED BY (bucket) AS SELECT 1 AS id, CURRENT_DATE AS bucket"
     execute = spark.sql
-    execute(sql.format(option="").replace("1 AS id", "0 AS previous_id"))
+    execute(
+        f"CREATE TABLE {target} USING DELTA PARTITIONED BY (bucket) "
+        "AS SELECT 0 AS id, CURRENT_DATE AS bucket"
+    )
+    source = target if outcome == "self_reference" else "VALUES (1) AS source(id)"
+    sql = (
+        f"CREATE OR REPLACE TABLE {target} USING DELTA {RECEIPT_OPTION} PARTITIONED BY (bucket) "
+        f"AS SELECT id + 1 AS id, CURRENT_DATE AS bucket FROM {source}"
+    )
     state = spark._jsparkSession.sessionState()
     ident = state.sqlParser().parseTableIdentifier(target)
     previous = state.catalog().getTableRawMetadata(ident)
-    manager, handle, _ = _session_manager()
+    manager, handle = _session_manager()
     handle._spark_session = spark
-    monkeypatch.setattr(handle, "wait_for_retry", lambda _: handle.require_not_cancelled())
-    submitted = []
-    probes = []
+    sleeps = []
+    clock = mock.Mock(wraps=time, sleep=sleeps.append)
+    monkeypatch.setattr("dbt.adapters.fabricspark.connections.time", clock)
+    monkeypatch.setattr(handle, "wait_for_retry", lambda _: None)
+    submitted, probes = [], []
 
     def inject(query, *args, **kwargs):
-        if query.startswith("CREATE OR REPLACE"):
-            submitted.append(query)
-            if len(submitted) == 1:
-                raise _spark_failure(PATH_READ + DRIVER_ANALYSIS)
-            if len(submitted) == 2:
-                raise _spark_failure(
-                    ARTIFACT_READ + ["example.Analysis.resolve"] * 450 + DRIVER_ANALYSIS,
-                    "CompletionException: ConnectionPoolTimeoutException",
-                )
-            assert len(submitted) == 3
-            execute(query)
-            if outcome == "stale_catalog":
-                state.catalog().alterTable(previous)
-            elif outcome == "unrelated_commit":
-                execute(sql.format(option=""))
-            elif outcome == "reused_receipt":
-                execute(query.replace("1 AS id", "2 AS id"))
-            raise _spark_failure(
-                [
-                    "example.SessionCatalog.requireDbExists",
-                    "example.UpdateCatalog$.replaceTable",
-                    "example.CreateDeltaTableCommand.runPostCommitUpdates",
-                ]
-            )
         if query.startswith("DESCRIBE HISTORY"):
             probes.append(query)
-            if outcome == "unavailable" or (outcome == "verified" and len(probes) == 1):
+            if outcome == "unreadable" or len(probes) == 1:
                 raise _spark_failure([], "catalog unavailable")
-        return execute(query, *args, **kwargs)
+        if not query.startswith("CREATE OR REPLACE"):
+            return execute(query, *args, **kwargs)
+        submitted.append(query)
+        if len(submitted) == 1:
+            raise _spark_failure(PATH_READ + DRIVER_ANALYSIS)
+        if len(submitted) == 2:
+            raise _spark_failure(ARTIFACT_READ + DRIVER_ANALYSIS, "CompletionException: timed out")
+        result = execute(query)
+        failed = len(submitted) == 3 or outcome == "stale_again"
+        if outcome == "unrelated_commit":
+            execute(f"INSERT INTO {target} VALUES (2, CURRENT_DATE)")
+        elif failed and outcome not in {"converged", "unreadable"}:
+            state.catalog().alterTable(previous)
+        if failed:
+            raise _spark_failure(POST_COMMIT)
+        return result
 
     monkeypatch.setattr(spark, "sql", inject)
-    if outcome == "verified":
-        manager.add_query(sql.format(option=RECEIPT_OPTION))
+    if error is None:
+        manager.add_query(sql, auto_begin=False)
     else:
-        with pytest.raises(DbtRuntimeError, match="Read-only verification failed"):
-            manager.add_query(sql.format(option=RECEIPT_OPTION))
-    assert len(submitted) == 3 and len(set(submitted)) == 1
+        with pytest.raises(DbtRuntimeError, match=error):
+            manager.add_query(sql, auto_begin=False)
+
+    assert sleeps == [30, 60]
+    assert len(submitted) == submissions and len(set(submitted[:3])) == 1
+    assert len(set(submitted)) == submissions - 2
     history = execute(f"DESCRIBE HISTORY {target}").collect()
-    tagged = [r for r in history if (r.userMetadata or "").startswith("dbt-fabricspark:")]
-    assert len(tagged) == (2 if outcome == "reused_receipt" else 1)
-    assert history[0].version == (2 if outcome in {"unrelated_commit", "reused_receipt"} else 1)
-    if outcome == "stale_catalog":
-        assert (
-            state.catalog()
-            .getTableRawMetadata(ident)
-            .properties()
-            .apply("delta.lastUpdateVersion")
-            == "0"
-        )
+    tagged = [row.userMetadata for row in history if row.userMetadata]
+    assert len(tagged) == len(set(tagged)) == submissions - 2
+    assert history[0].version == head_version
+    raw = state.catalog().getTableRawMetadata(ident)
+    assert raw.properties().apply("delta.lastUpdateVersion") == catalog_version
+    features = execute(f"DESCRIBE DETAIL {target}").head().tableFeatures
+    assert {"changeDataFeed", "deletionVectors"} <= set(features)

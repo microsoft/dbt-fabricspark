@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
-from dbt_common.exceptions import DbtRuntimeError
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from pyspark.sql import SparkSession
@@ -18,29 +17,46 @@ class UnverifiedDeltaWrite(Exception):
     pass
 
 
+class StaleCatalog(UnverifiedDeltaWrite):
+    pass
+
+
 def _quoted(value: str) -> str:
     return "`" + value.replace("`", "``") + "`"
 
 
+def _token() -> str:
+    return f"dbt-fabricspark:{uuid.uuid4().hex}"
+
+
 @dataclass(frozen=True)
 class DeltaReceipt:
+    sql: str
     target: str
     partitions: list[str]
     token: str
+    rerunnable: bool
 
     @classmethod
-    def prepare(cls, spark: SparkSession, sql: str) -> tuple[str, DeltaReceipt]:
-        if sql.count(RECEIPT_OPTION) != 1:
-            raise DbtRuntimeError("Expected exactly one Delta receipt option")
+    def prepare(cls, spark: SparkSession, sql: str) -> tuple[str, Optional[DeltaReceipt]]:
+        try:
+            receipt = cls._parse(spark, sql) if sql.count(RECEIPT_OPTION) == 1 else None
+        except Exception:
+            receipt = None
+        return (receipt.sql, receipt) if receipt else (sql.replace(RECEIPT_OPTION, ""), None)
+
+    @classmethod
+    def _parse(cls, spark: SparkSession, sql: str) -> Optional[DeltaReceipt]:
+        if spark.conf.get("spark.databricks.delta.commitInfo.userMetadata", None):
+            return None
+        jvm = spark._jvm
         plan = spark._jsparkSession.sessionState().sqlParser().parsePlan(sql)
         if not (
             plan.getClass().getName()
             == "org.apache.spark.sql.catalyst.plans.logical.ReplaceTableAsSelect"
             and plan.orCreate()
         ):
-            raise DbtRuntimeError(
-                "verify_delta_replace requires CREATE OR REPLACE TABLE AS SELECT"
-            )
+            return None
         spec = plan.tableSpec()
         options = spec.optionExpression().options()
         if (
@@ -53,34 +69,50 @@ class DeltaReceipt:
             or options.apply(0)._1() != "userMetadata"
             or options.apply(0)._2().getClass().getSimpleName() != "Literal"
             or options.apply(0)._2().value().toString() != "__dbt_fabricspark_delta_receipt__"
-            or spark.conf.get("spark.databricks.delta.commitInfo.userMetadata", None)
         ):
-            raise DbtRuntimeError(
-                "verify_delta_replace requires a managed Delta table without custom metadata"
-            )
+            return None
         parts = plan.name().nameParts()
-        target = ".".join(_quoted(parts.apply(i)) for i in range(parts.size()))
+        names = [parts.apply(i) for i in range(parts.size())]
         partitions = []
         transforms = plan.partitioning()
         for i in range(transforms.size()):
             transform = transforms.apply(i)
-            if transform.name() != "identity":
-                raise DbtRuntimeError(
-                    "verify_delta_replace supports only identity partition columns"
-                )
             fields = transform.references()[0].fieldNames()
-            if len(fields) != 1:
-                raise DbtRuntimeError(
-                    "verify_delta_replace does not support nested partition columns"
-                )
+            if transform.name() != "identity" or len(fields) != 1:
+                return None
             partitions.append(fields[0])
-        token = f"dbt-fabricspark:{uuid.uuid4().hex}"
-        return sql.replace(RECEIPT_OPTION, f"OPTIONS ('userMetadata' '{token}')"), cls(
-            target, partitions, token
+
+        # A full rerun is only a fresh replacement when the query cannot read the target
+        # or call code with side effects.
+        query = plan.query().treeString()
+        builtin = jvm.org.apache.spark.sql.catalyst.analysis.FunctionRegistry.builtin()
+        identifier = jvm.org.apache.spark.sql.catalyst.FunctionIdentifier
+        rerunnable = (
+            "ScriptTransformation" not in query
+            and all(
+                relation.split(", ")[-1].lower() != names[-1].lower()
+                for relation in re.findall(r"UnresolvedRelation \[([^\]]*)\]", query)
+            )
+            and all(
+                builtin.functionExists(identifier.apply(name))
+                for name in set(re.findall(r"'([\w.]+)\(", query))
+            )
+        )
+        token = _token()
+        return cls(
+            sql.replace(RECEIPT_OPTION, f"OPTIONS ('userMetadata' '{token}')"),
+            ".".join(_quoted(name) for name in names),
+            partitions,
+            token,
+            rerunnable,
         )
 
+    def renew(self) -> DeltaReceipt:
+        token = _token()
+        return replace(self, sql=self.sql.replace(self.token, token), token=token)
+
     def _head(self, spark: SparkSession, target: str):
-        history = (
+        return (
             spark.sql(f"DESCRIBE HISTORY {target} LIMIT 1")
             .selectExpr(
                 "version",
@@ -91,37 +123,54 @@ class DeltaReceipt:
             )
             .head()
         )
-        if history is None or history.userMetadata != self.token or history.operation != _RTAS:
-            raise UnverifiedDeltaWrite("Latest Delta commit is not this replacement")
-        return history
 
-    def verify(self, spark: SparkSession) -> int:
-        spark.catalog.refreshTable(self.target)
+    def _versions(self, spark: SparkSession, target: str) -> list[int]:
+        history = spark.sql(f"DESCRIBE HISTORY {target}")
+        rows = history.where(history.userMetadata == self.token).select("version").limit(2)
+        return [row.version for row in rows.collect()]
+
+    def verify(self, spark: SparkSession) -> Optional[int]:
+        from pyspark.errors import AnalysisException
+
+        try:
+            spark.catalog.refreshTable(self.target)
+        except AnalysisException as err:
+            if getattr(err, "getCondition", err.getErrorClass)() == "TABLE_OR_VIEW_NOT_FOUND":
+                return None
+            raise
         head = self._head(spark, self.target)
+        if head is None or head.userMetadata != self.token:
+            if self._versions(spark, self.target):
+                raise UnverifiedDeltaWrite("A newer Delta commit follows this replacement")
+            return None
         detail = spark.sql(f"DESCRIBE DETAIL {self.target}").head()
+        stale = self._mismatch(spark, head, detail)
+        physical = "delta." + _quoted(detail.location)
+        if (
+            head.operation != _RTAS
+            or self._versions(spark, physical) != [head.version]
+            or self._head(spark, physical) != head
+            or self._head(spark, self.target) != head
+        ):
+            raise UnverifiedDeltaWrite("The receipt is not the unique latest Delta commit")
+        if stale:
+            raise StaleCatalog(stale)
+        return head.version
+
+    def _mismatch(self, spark: SparkSession, head, detail) -> Optional[str]:
         params = head.operationParameters
         if (
-            detail is None
-            or detail.format != "delta"
+            detail.format != "delta"
             or not detail.id
             or not detail.location
             or params.get("isManaged") != "true"
             or detail.partitionColumns != self.partitions
             or json.loads(params["partitionBy"]) != self.partitions
             or json.loads(params["properties"]) != detail.properties
-            or set(detail.tableFeatures)
-            - {
-                "appendOnly",
-                "invariants",
-                "checkConstraints",
-                "generatedColumns",
-                "changeDataFeed",
-            }
+            or any(feature.startswith("icebergCompat") for feature in detail.tableFeatures)
             or any(key.startswith("delta.universalFormat.") for key in detail.properties)
         ):
-            raise UnverifiedDeltaWrite(
-                "Delta metadata does not match the supported managed replacement"
-            )
+            return "Delta metadata does not match a supported managed replacement"
 
         # A Delta-backed DESCRIBE can reconstruct a current schema from the log even
         # when the metastore is stale. Use the resolved identifier for an external catalog read.
@@ -133,9 +182,9 @@ class DeltaReceipt:
         elif plan.getClass().getSimpleName() == "DataSourceV2Relation":
             catalog_table = plan.table().catalogTable()
         else:
-            raise UnverifiedDeltaWrite("Target did not resolve to a catalog-backed Delta table")
+            return "Target did not resolve to a catalog-backed Delta table"
         if catalog_table.isEmpty():
-            raise UnverifiedDeltaWrite("No resolved catalog identifier")
+            return "No resolved catalog identifier"
         raw = (
             spark._jsparkSession.sessionState()
             .catalog()
@@ -175,16 +224,5 @@ class DeltaReceipt:
             or props.size() != len(expected)
             or any(not props.contains(k) or props.apply(k) != v for k, v in expected.items())
         ):
-            raise UnverifiedDeltaWrite(
-                "Fresh catalog binding, schema or properties do not match the committed version"
-            )
-        physical = "delta." + _quoted(detail.location)
-        history = spark.sql(f"DESCRIBE HISTORY {physical}")
-        matches = (
-            history.where(history.userMetadata == self.token).select("version").limit(2).collect()
-        )
-        if len(matches) != 1 or matches[0].version != head.version:
-            raise UnverifiedDeltaWrite("The receipt does not identify a unique Delta commit")
-        if self._head(spark, physical) != head or self._head(spark, self.target) != head:
-            raise UnverifiedDeltaWrite("Delta head changed during catalog verification")
-        return head.version
+            return "Fresh catalog binding, schema or properties do not match the committed version"
+        return None

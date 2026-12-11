@@ -51,6 +51,49 @@ def livy_cursor(request, monkeypatch):
         ]
     ]
     + [
+        pytest.param(sql, sql, id=name)
+        for name, sql in [
+            (
+                "quoted_hint_alias",
+                "SELECT /*+ BROADCAST(`g/*v2`) */ * FROM f JOIN g AS `g/*v2` USING (id)",
+            ),
+            (
+                "quoted_hint_terminator",
+                "SELECT /*+ BROADCAST(`g*/v2`) */ * FROM f JOIN g AS `g*/v2` USING (id)",
+            ),
+            (
+                "escaped_hint_identifier",
+                "SELECT /*+ BROADCAST(`g``/*v2`) */ * FROM f JOIN g AS `g``/*v2` USING (id)",
+            ),
+            ("single_quoted_literal", "SELECT '/* keep */' AS value"),
+            ("double_quoted_literal", 'SELECT "/* keep */" AS value'),
+            ("doubled_quote_literal", "SELECT 'it''s /* kept */' AS value"),
+            ("backslash_quoted_literal", r"SELECT 'it\'s /* kept */' AS value"),
+            ("unterminated_comment", "SELECT /* keep unclosed\ncomment"),
+            ("unterminated_quote", "SELECT 'keep /* unclosed */"),
+        ]
+    ]
+    + [
+        pytest.param(
+            "SELECT '/* keep */' /* remove */ AS value",
+            "SELECT '/* keep */'\nAS value",
+            id="literal_and_comment",
+        ),
+        pytest.param(
+            "SELECT 1 -- /* keep */\n/* remove */ FROM f",
+            "SELECT 1 -- /* keep */\nFROM f",
+            id="line_and_block_comments",
+        ),
+        pytest.param(
+            "SELECT 1 /* outer /* inner */ still outer */ FROM f",
+            "SELECT 1\nFROM f",
+            id="nested_block_comment",
+        ),
+        pytest.param(
+            "SELECT /* first */ /* second */ 1",
+            "SELECT\n\n1",
+            id="consecutive_comment_whitespace",
+        ),
         pytest.param(
             "select /*+ BROADCAST(g) */ /* ordinary */ /*+ REPARTITION(10) */ f.id from f",
             "select /*+ BROADCAST(g) */\n/*+ REPARTITION(10) */ f.id from f",

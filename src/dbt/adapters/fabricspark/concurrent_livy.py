@@ -5,7 +5,6 @@ import datetime as dt
 import hashlib
 import json
 import os
-import re
 import sys
 import tempfile
 import threading
@@ -23,6 +22,7 @@ from dbt.adapters.events.logging import AdapterLogger
 from dbt.adapters.exceptions import FailedToConnectError
 from dbt.adapters.fabricspark import livysession as _livy_helpers
 from dbt.adapters.fabricspark._http_utils import parse_retry_after
+from dbt.adapters.fabricspark._sql_utils import strip_block_comments
 from dbt.adapters.fabricspark.credentials import FabricSparkCredentials
 from dbt.adapters.fabricspark.livy_backend import LivyBackend, coerce_time_columns
 from dbt.adapters.fabricspark.shortcuts import ShortcutClient, create_and_prune_shortcuts
@@ -884,7 +884,7 @@ class HighConcurrencyCursor:
 
     @staticmethod
     def _strip_block_comments(sql: str) -> str:
-        return re.sub(r"\s*/\*(?!\+).*?\*/\s*", "\n", sql, flags=re.DOTALL).strip()
+        return strip_block_comments(sql)
 
     def execute(self, sql: str, *parameters: Any) -> None:
         if len(parameters) > 0:

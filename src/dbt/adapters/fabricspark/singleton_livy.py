@@ -3,7 +3,6 @@ from __future__ import annotations
 import atexit
 import datetime as dt
 import json
-import re
 import threading
 import time
 from types import TracebackType
@@ -18,6 +17,7 @@ from dbt.adapters.events.logging import AdapterLogger
 from dbt.adapters.exceptions import FailedToConnectError
 from dbt.adapters.fabricspark import livysession as _livy_helpers
 from dbt.adapters.fabricspark._http_utils import parse_retry_after
+from dbt.adapters.fabricspark._sql_utils import strip_block_comments
 from dbt.adapters.fabricspark.credentials import FabricSparkCredentials
 from dbt.adapters.fabricspark.livy_backend import LivyBackend, coerce_time_columns
 from dbt.adapters.fabricspark.shortcuts import ShortcutClient, create_and_prune_shortcuts
@@ -479,11 +479,10 @@ class LivyCursor:
 
     def _getLivySQL(self, sql) -> str:
         # The Livy SQL submit path interpolates this string into a code block
-        # for the server-side interpreter, so embedded /* ... */ comments are
-        # stripped here before submission. Client-side escaping is unnecessary
+        # for the server-side interpreter, so ordinary /* ... */ comments are
+        # stripped here, preserving /*+ ... */ optimizer hints. Escaping is unnecessary
         # because submission uses POST JSON, not URL encoding.
-        code = re.sub(r"\s*/\*(.|\n)*?\*/\s*", "\n", sql, flags=re.DOTALL).strip()
-        return code
+        return strip_block_comments(sql)
 
     def _getLivyResult(self, res_obj) -> Response:
         json_res = res_obj.json()

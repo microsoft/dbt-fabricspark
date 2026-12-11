@@ -1,12 +1,18 @@
 def _quoted_end(sql: str, index: int) -> int:
     quote = sql[index]
+    raw = (
+        quote != "`"
+        and index > 0
+        and sql[index - 1] in "rR"
+        and (index == 1 or not (sql[index - 2].isalnum() or sql[index - 2] == "_"))
+    )
     index += 1
     while index < len(sql):
-        if sql[index] == "\\" and quote != "`":
+        if sql[index] == "\\" and quote != "`" and not raw:
             index += 2
         elif sql[index] == quote:
             index += 1
-            if index < len(sql) and sql[index] == quote:
+            if not raw and index < len(sql) and sql[index] == quote:
                 index += 1
             else:
                 return index
@@ -25,7 +31,7 @@ def _block_comment_end(sql: str, index: int) -> int | None:
         elif hint and depth == 1 and sql.startswith("--", index):
             while index < len(sql) and sql[index] not in "\r\n":
                 index += 1
-        elif sql.startswith("/*", index):
+        elif sql.startswith("/*", index) and not sql.startswith("/*+", index):
             depth += 1
             index += 2
         elif sql.startswith("*/", index):

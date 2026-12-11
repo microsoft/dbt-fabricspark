@@ -75,6 +75,26 @@ def livy_cursor(request, monkeypatch):
     ]
     + [
         pytest.param(
+            "/* hint syntax: /*+ */ SELECT '*/' AS marker",
+            "SELECT '*/' AS marker",
+            id="hint_opener_inside_comment",
+        ),
+        pytest.param(
+            r"SELECT r'\' AS value /* remove */",
+            r"SELECT r'\' AS value",
+            id="raw_single_quoted_literal",
+        ),
+        pytest.param(
+            r'SELECT R"\" AS value /* remove */',
+            r'SELECT R"\" AS value',
+            id="raw_double_quoted_literal",
+        ),
+        pytest.param(
+            r"SELECT r'raw''it\'s /* keep */' /* remove */",
+            r"SELECT r'raw''it\'s /* keep */'",
+            id="raw_and_escaped_adjacent_literals",
+        ),
+        pytest.param(
             "SELECT '/* keep */' /* remove */ AS value",
             "SELECT '/* keep */'\nAS value",
             id="literal_and_comment",

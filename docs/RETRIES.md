@@ -24,8 +24,11 @@ operation can produce duplicate effects.
 
 With `method: session`, a `table` model with `file_format: delta` and no custom
 `options` tags its `CREATE OR REPLACE TABLE ... AS SELECT` with a unique Delta
-`userMetadata` value. Tagging is skipped for a location, comment, table
-properties, or non-identity partitioning. If the session sets
+`userMetadata` value. Managed tables with identity partitions or Delta liquid
+clustering on top-level columns are supported. Tagging is skipped for a location,
+comment, table properties, or an unsupported transform. If the adapter requested
+a tag but could not prepare it, the statement can still run; only a proven
+pre-write catalog failure permits another submission. If the session sets
 `spark.databricks.delta.commitInfo.userMetadata`, the commit keeps that value
 instead of the tag, so a failure that is not shown to precede the command fails
 the model without running the statement again. When a tagged statement fails
@@ -43,6 +46,9 @@ with an error that a rule above would retry:
     asking the catalog to resolve the name again for `DESCRIBE DETAIL`.
     Fabric can add `delta.targetFileSize.adaptive` without listing it in the
     write's operation parameters; the setting must still agree with the catalog.
+    For clustered tables, the ordered columns must match the request, commit,
+    physical table and catalog. Fabric's own catalog revision fields must agree
+    between the resolved and fresh bindings; they do not exempt user properties.
   - No commit carries the tag: the retry continues. If the table is not
     registered, the model fails, because a new table's commit can precede its
     registration at a location the adapter cannot verify.
@@ -58,8 +64,8 @@ with an error that a rule above would retry:
 
 The adapter does not lock the table. Another writer or maintenance job that
 commits to the target during the run makes verification fail rather than
-succeed, so schedule them apart. Untagged statements keep the configured retry
-behavior, which can replay a write that already committed.
+succeed, so schedule them apart. Statements for which no receipt was requested
+keep the configured retry behavior, which can replay a write that already committed.
 
 While a `streaming_table` model awaits its run, a `metadata_error` status row whose
 failure matches a pattern is treated as a transient catalog read. The adapter keeps

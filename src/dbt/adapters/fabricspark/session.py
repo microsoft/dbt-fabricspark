@@ -406,11 +406,13 @@ class SessionConnectionWrapper(FabricSparkConnectionWrapper):
 
     def recover_delta_replace(
         self,
-        receipt: DeltaReceipt,
+        receipt: Optional[DeltaReceipt],
         error: Exception,
         limit: int,
         backoff: Callable[[int], float],
     ) -> bool:
+        if receipt is None:
+            raise _unknown_outcome(error, "The Delta replacement was not tagged") from error
         assert self._cursor is not None
         logger.info(f"Checking Delta history for {receipt.target} after: {type(error).__name__}")
         rebuilt = False

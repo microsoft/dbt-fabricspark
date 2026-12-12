@@ -180,6 +180,63 @@ def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, tmp
     assert {"changeDataFeed", "deletionVectors"} <= set(features)
 
 
+@pytest.mark.parametrize("changed", [None, "operation", "detail", "binding"])
+def test_clustered_replacement_after_commit(spark, monkeypatch, changed):
+    target = "default.receipt_" + uuid.uuid4().hex
+    sql = (
+        f"CREATE OR REPLACE TABLE {target} USING DELTA {RECEIPT_OPTION} "
+        "CLUSTER BY (b, a) AS SELECT 1 AS a, 2 AS b"
+    )
+    manager, handle = _session_manager()
+    handle._spark_session = spark
+    execute = spark.sql
+    submitted = []
+
+    def inject(query, *args, **kwargs):
+        if query.startswith("CREATE OR REPLACE"):
+            assert not submitted, "committed clustered replacement was submitted twice"
+            submitted.append(query)
+            execute(query)
+            raise _spark_failure(POST_COMMIT)
+        frame = execute(query, *args, **kwargs)
+        if changed == "detail" and query.startswith("DESCRIBE DETAIL"):
+            return frame.withColumn("clusteringColumns", lit(["a", "b"]))
+        return frame
+
+    if changed == "operation":
+        head = DeltaReceipt._head
+
+        def reverse_operation(self, spark, target):
+            row = head(self, spark, target).asDict()
+            row["operationParameters"] = {**row["operationParameters"], "clusterBy": '["a","b"]'}
+            return Row(**row)
+
+        monkeypatch.setattr(DeltaReceipt, "_head", reverse_operation)
+    elif changed == "binding":
+        resolve = DeltaReceipt._catalog_table
+
+        def reverse_catalog(self, spark):
+            binding, table_id = resolve(self, spark)
+            changed_binding = mock.Mock(wraps=binding)
+            changed_binding.properties.return_value = binding.properties().updated(
+                "clusteringColumns", '[["a"],["b"]]'
+            )
+            return changed_binding, table_id
+
+        monkeypatch.setattr(DeltaReceipt, "_catalog_table", reverse_catalog)
+
+    monkeypatch.setattr(spark, "sql", inject)
+    if changed:
+        with pytest.raises(DbtRuntimeError, match="does not match.*not run again"):
+            manager.add_query(sql, auto_begin=False)
+    else:
+        manager.add_query(sql, auto_begin=False)
+    history = execute(f"DESCRIBE HISTORY {target}").collect()
+    assert len(history) == len(submitted) == 1
+    assert history[0].userMetadata.startswith("dbt-fabricspark:")
+    assert history[0].userMetadata in submitted[0]
+
+
 def test_session_user_metadata_replacement_is_not_run_again(spark, monkeypatch):
     target = "default.receipt_" + uuid.uuid4().hex
     execute = spark.sql

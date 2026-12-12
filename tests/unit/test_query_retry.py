@@ -11,6 +11,7 @@ from dbt.adapters.fabricspark.delta_receipt import (
     DeltaReceipt,
     StaleCatalog,
     UnverifiedDeltaWrite,
+    _fabric_catalog_fields,
 )
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.session import SessionConnection, SessionConnectionWrapper
@@ -342,6 +343,45 @@ def test_ineligible_receipt_option_is_removed():
             None,
         )
     assert "unavailable" in logger.warning.call_args.args[0]
+
+
+@pytest.mark.parametrize("parse_failure", [None, RuntimeError("unsupported transform")])
+def test_unprepared_marked_replacement_is_not_replayed(parse_failure):
+    manager, handle = _session_manager()
+    spark = handle._spark_session
+    spark.sql.side_effect = [_spark_failure(POST_COMMIT), AssertionError("write was replayed")]
+    with (
+        mock.patch.object(DeltaReceipt, "_parse", return_value=None, side_effect=parse_failure),
+        mock.patch("dbt.adapters.fabricspark.connections.time.sleep") as sleep,
+        pytest.raises(DbtRuntimeError, match="not tagged.*not run again"),
+    ):
+        manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
+    spark.sql.assert_called_once_with(CTAS.format(option=""))
+    sleep.assert_not_called()
+
+
+def test_catalog_revision_is_not_a_wildcard_for_user_properties():
+    fields = {
+        "xCatalogMetadataVersion": "202405",
+        "xCatalogTableType": "MANAGED",
+        "xStorageProvider": "delta",
+        "eTag": "0xABC123",
+        "lastModifiedTime": "2026-01-01T10:00:00Z",
+    }
+
+    def props(values):
+        return SimpleNamespace(contains=values.__contains__, apply=values.__getitem__)
+
+    bound = props(fields)
+    assert _fabric_catalog_fields(bound, props({**fields, "custom.size": "128m"}), {}) == fields
+    for changed in (
+        {**fields, "eTag": "0xDEF456"},
+        {k: v for k, v in fields.items() if k != "eTag"},
+    ):
+        with pytest.raises(UnverifiedDeltaWrite):
+            _fabric_catalog_fields(bound, props(changed), {})
+    with pytest.raises(UnverifiedDeltaWrite):
+        _fabric_catalog_fields(bound, bound, {"eTag": "user-set"})
 
 
 def _session_manager():

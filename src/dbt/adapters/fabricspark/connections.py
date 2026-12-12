@@ -33,7 +33,7 @@ from dbt.adapters.fabricspark.concurrent_livy import (
     HighConcurrencyReplPool,
     HighConcurrencySessionManager,
 )
-from dbt.adapters.fabricspark.delta_receipt import DeltaReceipt
+from dbt.adapters.fabricspark.delta_receipt import RECEIPT_OPTION, DeltaReceipt
 from dbt.adapters.fabricspark.livysession import (
     LivySessionConnectionWrapper,
     LivySessionManager,
@@ -562,10 +562,15 @@ class FabricSparkConnectionManager(SQLConnectionManager):
             attempt = 1
             generic_attempt_limit = (connection.credentials.connect_retries or 2) + 1
             receipt = None
-            if (
+            receipt_requested = (
                 connection.credentials.method == FabricSparkConnectionMethod.SESSION
-                and not bindings
-            ):
+                and RECEIPT_OPTION in sql
+            )
+            if receipt_requested:
+                if bindings:
+                    raise DbtRuntimeError(
+                        "Cannot prepare a Delta replacement receipt with bindings"
+                    )
                 sql, receipt = DeltaReceipt.prepare(cursor.handle._spark_session, sql)
             while True:
                 try:
@@ -613,7 +618,7 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                         raise
 
                     if (
-                        receipt is not None
+                        receipt_requested
                         and not initial_catalog_lookup(e)
                         and cursor.recover_delta_replace(receipt, e, attempt_limit, backoff)
                     ):

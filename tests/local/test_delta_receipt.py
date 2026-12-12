@@ -1,3 +1,4 @@
+import json
 import shutil
 import time
 import uuid
@@ -5,9 +6,10 @@ from unittest import mock
 
 import pytest
 from dbt_common.exceptions import DbtRuntimeError
-from pyspark.sql import SparkSession
+from pyspark.sql import Row, SparkSession
+from pyspark.sql.functions import lit
 
-from dbt.adapters.fabricspark.delta_receipt import RECEIPT_OPTION
+from dbt.adapters.fabricspark.delta_receipt import RECEIPT_OPTION, DeltaReceipt
 from tests.unit.test_query_retry import (
     ARTIFACT_READ,
     DRIVER_ANALYSIS,
@@ -31,6 +33,7 @@ def spark(tmp_path_factory):
         .config("spark.sql.warehouse.dir", str(tmp_path_factory.mktemp("warehouse")))
         .config("spark.databricks.delta.snapshotPartitions", "1")
         .config("spark.databricks.delta.catalog.update.enabled", "true")
+        .config("spark.databricks.delta.allowArbitraryProperties.enabled", "true")
         .config("spark.databricks.delta.properties.defaults.enableChangeDataFeed", "true")
         .config("spark.databricks.delta.properties.defaults.enableDeletionVectors", "true")
         .getOrCreate()
@@ -50,6 +53,12 @@ OUTCOMES = {
     "udf_view": (3, 1, "0", "user code.*not run again"),
     "unrelated_commit": (3, 2, "1", "newer Delta commit"),
     "unreadable": (3, 1, "1", "unreadable"),
+    "fabric_adaptive": (3, 1, "1", None),
+    "unrecorded_user_property": (3, 1, "1", "metadata does not match"),
+    "different_adaptive_value": (3, 1, "1", "metadata does not match"),
+    "wrong_id": (3, 1, "1", "ID or location"),
+    "wrong_location": (3, 1, "1", "ID or location"),
+    "unreadable_binding": (3, 1, "1", "unreadable"),
 }
 
 
@@ -88,8 +97,35 @@ def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, tmp
     monkeypatch.setattr("dbt.adapters.fabricspark.connections.time", clock)
     monkeypatch.setattr(handle, "wait_for_retry", lambda _: None)
     submitted, probes = [], []
+    extra = {
+        "fabric_adaptive": "delta.targetFileSize.adaptive",
+        "different_adaptive_value": "delta.targetFileSize.adaptive",
+        "unrecorded_user_property": "custom.size",
+    }.get(outcome)
+    if extra:
+        original_head = DeltaReceipt._head
+
+        def reported_head(self, spark, target):
+            head = original_head(self, spark, target).asDict()
+            params = dict(head["operationParameters"])
+            props = json.loads(params["properties"])
+            assert props[extra] == "128m"
+            if outcome == "different_adaptive_value":
+                props[extra] = "64m"
+            else:
+                del props[extra]
+            head["operationParameters"] = {**params, "properties": json.dumps(props)}
+            return Row(**head)
+
+        monkeypatch.setattr(DeltaReceipt, "_head", reported_head)
 
     def inject(query, *args, **kwargs):
+        if query.startswith("DESCRIBE DETAIL"):
+            if outcome == "fabric_adaptive" and "location" not in kwargs:
+                raise _spark_failure([], "named DESCRIBE DETAIL catalog timeout")
+            if outcome in {"wrong_id", "wrong_location"}:
+                column = "id" if outcome == "wrong_id" else "location"
+                return execute(query, *args, **kwargs).withColumn(column, lit("different"))
         if query.startswith("DESCRIBE HISTORY"):
             probes.append(query)
             if outcome == "unreadable" or len(probes) == 1:
@@ -101,17 +137,30 @@ def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, tmp
             raise _spark_failure(PATH_READ + DRIVER_ANALYSIS)
         if len(submitted) == 2:
             raise _spark_failure(ARTIFACT_READ + DRIVER_ANALYSIS, "CompletionException: timed out")
+        if extra:
+            query = query.replace(" AS SELECT", f" TBLPROPERTIES ('{extra}'='128m') AS SELECT")
         result = execute(query)
         failed = len(submitted) == 3 or outcome == "stale_again"
         if outcome == "unrelated_commit":
             execute(f"INSERT INTO {target} VALUES (2, CURRENT_DATE)")
-        elif failed and outcome not in {"converged", "unreadable"}:
+        elif failed and outcome in {
+            "stale_catalog",
+            "stale_again",
+            "self_reference",
+            "target_view",
+            "target_alias",
+            "udf_view",
+        }:
             state.catalog().alterTable(previous)
         if failed:
             raise _spark_failure(POST_COMMIT)
         return result
 
     monkeypatch.setattr(spark, "sql", inject)
+    if outcome == "unreadable_binding":
+        monkeypatch.setattr(
+            spark, "table", mock.Mock(side_effect=_spark_failure([], "catalog unavailable"))
+        )
     if error is None:
         manager.add_query(sql, auto_begin=False)
     else:

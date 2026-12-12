@@ -123,7 +123,7 @@ class CatalogBackpressure:
 
     Each signal halves the limit down to ``floor``. The limit doubles again, up to
     ``ceiling``, only after ``restore_seconds`` without a signal and at least as many
-    successful statements as the current limit.
+    statements reported through ``succeeded`` as the current limit.
     """
 
     def __init__(
@@ -160,16 +160,17 @@ class CatalogBackpressure:
             finally:
                 self._waiting -= 1
             self._running += 1
-        succeeded = False
         try:
             yield
-            succeeded = True
         finally:
             with self._condition:
                 self._running -= 1
-                self._successes += succeeded
                 self._restore()
                 self._condition.notify_all()
+
+    def succeeded(self) -> None:
+        with self._condition:
+            self._successes += 1
 
     def signal(self) -> None:
         with self._condition:

@@ -594,6 +594,8 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                         if deadline is not None and time.monotonic() > deadline:
                             break
                         cursor.execute(sql, bindings)
+                        if backpressure:
+                            backpressure.succeeded()
                     return
                 except Exception as e:
                     last_error = e

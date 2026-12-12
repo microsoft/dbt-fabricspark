@@ -625,6 +625,28 @@ def test_prewrite_retry_never_starts_after_the_window(session, oversleep, admiss
     assert admissions == ["in", "out", "in", "out"]
 
 
+def test_only_completed_statements_count_as_backpressure_progress(session):
+    session.manager._job_retry_policy = replace(PRE_WRITE, pre_write_window_seconds=100)
+    now = [0.0]
+    limiter = session.manager._backpressure = CatalogBackpressure(2, 1, 0, clock=lambda: now[0])
+    session.spark.sql.side_effect = [_spark_failure(FUTURE_WAIT + DRIVER_ANALYSIS, FUTURE_TIMEOUT)]
+    with (
+        mock.patch("dbt.adapters.fabricspark.message_retry.random.uniform", lambda _, cap: cap),
+        mock.patch("dbt.adapters.fabricspark.connections.time.monotonic", lambda: now[0]),
+        mock.patch(
+            "dbt.adapters.fabricspark.connections.time.sleep",
+            side_effect=lambda delay: now.__setitem__(0, now[0] + delay + 100),
+        ),
+        pytest.raises(Exception, match="Future timed out"),
+    ):
+        session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
+    assert limiter.limit == 1
+
+    session.spark.sql.side_effect = None
+    session.manager.add_query("select 1", auto_begin=False)
+    assert limiter.limit == 2
+
+
 def test_later_unproven_failure_keeps_receipt_checks_and_the_shared_count(session):
     session.manager._job_retry_policy = PRE_WRITE
     session.verify.return_value = None
@@ -737,11 +759,12 @@ def test_backpressure_restores_only_after_successful_progress():
     now[0] = 10_000
     assert limiter.limit == 16
     for permit in stuck:
+        limiter.succeeded()
         permit.__exit__(None, None, None)
     assert limiter.limit == 32
     for _ in range(32):
         with limiter.permit():
-            pass
+            limiter.succeeded()
     assert limiter.limit == 32
     now[0] += 120
     assert limiter.limit == 64

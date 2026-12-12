@@ -32,11 +32,17 @@ the model without running the statement again. When a tagged statement fails
 with an error that a rule above would retry:
 
 - If the Spark stack shows the failure happened while resolving relations in the
-  catalog, before the command ran, the statement is retried as usual.
+  catalog, before the command ran, the statement is retried as usual. This includes
+  `Failed to get database metadata` when the linked socket timeout and the wrapper
+  both identify the same top-level OneLake lookup. The message alone is not enough.
 - Otherwise the adapter first reads the table's Delta history and catalog
   record, retrying those reads with jittered backoff up to the same attempt limit.
   - The latest commit carries the tag and the catalog matches it: the model
-    succeeds without running the statement again.
+    succeeds without running the statement again. The adapter reads Delta detail
+    by the resolved table's physical location and checks its ID, rather than
+    asking the catalog to resolve the name again for `DESCRIBE DETAIL`.
+    Fabric can add `delta.targetFileSize.adaptive` without listing it in the
+    write's operation parameters; the setting must still agree with the catalog.
   - No commit carries the tag: the retry continues. If the table is not
     registered, the model fails, because a new table's commit can precede its
     registration at a location the adapter cannot verify.

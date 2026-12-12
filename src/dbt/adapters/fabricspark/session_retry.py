@@ -6,10 +6,57 @@ _SQL = "org.apache.spark.sql."
 _EXEC = _SQL + "execution.QueryExecution."
 _ACTIVE = _SQL + "SparkSession.withActive"
 _RESOLVE = _SQL + "catalyst.analysis.Analyzer$ResolveRelations$."
+_METADATA = "com.microsoft.azure.trident.spark.sql.SparkCatalogHelper.getDatabaseMetadata"
+_CATALOG = "com.microsoft.fabric.spark.catalog."
 
 
 def initial_catalog_lookup(exc: Exception) -> bool:
-    frames = _outer_frames(exc)
+    from py4j.protocol import Py4JError
+
+    origin = _java_origin(exc)
+    if origin is None:
+        return False
+    try:
+        lookup = _driver_lookup(origin)
+        if not lookup:
+            return False
+        if _is_catalog_read(lookup):
+            return True
+        if (
+            lookup[0] != _METADATA
+            or origin.getClass().getName() != "java.lang.IllegalStateException"
+            or origin.getMessage() != "Failed to get database metadata"
+        ):
+            return False
+
+        cause = origin.getCause()
+        if (
+            cause is None
+            or cause.getClass().getName() != "java.util.concurrent.CompletionException"
+        ):
+            return False
+        timeout = cause.getCause()
+        if timeout is None or timeout.getClass().getName() != "java.net.SocketTimeoutException":
+            return False
+
+        # Each linked throwable must independently lead into the same driver lookup.
+        if _driver_lookup(cause)[-len(lookup) :] != lookup:
+            return False
+        nested = _driver_lookup(timeout)
+        if nested[-len(lookup) :] != lookup:
+            return False
+        read = nested[: -len(lookup)]
+        api = read.index(_CATALOG + "onelake.V1TableApiClientImpl.resolveArtifact")
+        artifact = read.index(
+            _CATALOG + "onelake.UserContextOnelakePbiObjectsResolver.getArtifact", api + 1
+        )
+        return _CATALOG + "OnelakeExternalCatalog.databaseExists" in read[artifact + 1 :]
+    except (Py4JError, OSError, ValueError):
+        return False
+
+
+def _driver_lookup(throwable) -> list[str]:
+    frames = [f"{f.getClassName()}.{f.getMethodName()}" for f in throwable.getStackTrace()]
     try:
         resolve = next(
             i
@@ -18,29 +65,7 @@ def initial_catalog_lookup(exc: Exception) -> bool:
         )
         analyzed = frames.index(_EXEC + "analyzed", resolve)
     except (StopIteration, ValueError):
-        return False
-
-    lookup = frames[:resolve]
-    read = next(
-        (
-            i
-            for i, frame in enumerate(lookup)
-            if frame.endswith(
-                (
-                    ".AzureStorageHandler.listPaths",
-                    ".UserContextOnelakePbiObjectsResolver.getArtifact",
-                )
-            )
-        ),
-        None,
-    )
-    if read is None or not any(
-        frame.endswith(
-            (".OnelakeExternalCatalog.getTable", ".OnelakeExternalCatalog.databaseExists")
-        )
-        for frame in lookup[read + 1 :]
-    ):
-        return False
+        return []
     if any(
         "CreateDeltaTableCommand." in frame
         or ".UpdateCatalog" in frame
@@ -48,13 +73,29 @@ def initial_catalog_lookup(exc: Exception) -> bool:
         or "eagerlyExecuteCommands" in frame
         for frame in frames
     ):
-        return False
+        return []
 
     # A nested analyzer also calls assertAnalyzed. Its caller must be the driver's
     # top-level Dataset.ofRows -> SparkSession.sql, not a command or a second SQL call.
     # Spark 4 moved both classes to the classic package.
     tail = frames[analyzed + 1 :]
-    return any(_driver_sql(tail, _SQL + package) for package in ("classic.", ""))
+    if any(_driver_sql(tail, _SQL + package) for package in ("classic.", "")):
+        return frames[: resolve + 1]
+    return []
+
+
+def _is_catalog_read(lookup: list[str]) -> bool:
+    for i, frame in enumerate(lookup):
+        if frame.endswith(
+            (".AzureStorageHandler.listPaths", ".UserContextOnelakePbiObjectsResolver.getArtifact")
+        ):
+            return any(
+                f.endswith(
+                    (".OnelakeExternalCatalog.getTable", ".OnelakeExternalCatalog.databaseExists")
+                )
+                for f in lookup[i + 1 :]
+            )
+    return False
 
 
 def _driver_sql(tail: list[str], package: str) -> bool:
@@ -70,23 +111,17 @@ def _driver_sql(tail: list[str], package: str) -> bool:
     )
 
 
-def _outer_frames(exc: Exception) -> list[str]:
-    from py4j.protocol import Py4JError, Py4JJavaError
+def _java_origin(exc: Exception):
+    from py4j.protocol import Py4JJavaError
     from pyspark.errors.exceptions.captured import CapturedException
 
-    origin = None
     if isinstance(exc, Py4JJavaError):
-        origin = exc.java_exception
-    elif isinstance(exc, DbtRuntimeError) and isinstance(exc.__cause__, CapturedException):
-        origin = exc.__cause__._origin
-    elif isinstance(exc, CapturedException):
-        origin = exc._origin
-    if origin is None:
-        return []
-    try:
-        return [f"{f.getClassName()}.{f.getMethodName()}" for f in origin.getStackTrace()]
-    except (Py4JError, OSError):
-        return []
+        return exc.java_exception
+    if isinstance(exc, DbtRuntimeError) and isinstance(exc.__cause__, CapturedException):
+        return exc.__cause__._origin
+    if isinstance(exc, CapturedException):
+        return exc._origin
+    return None
 
 
 def _has_gateway_sql_tail(frames: list[str], sql: str) -> bool:

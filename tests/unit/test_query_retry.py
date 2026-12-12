@@ -265,6 +265,74 @@ def test_nested_cause_is_not_evidence_of_initial_lookup():
     assert not initial_catalog_lookup(exc)
 
 
+TRIDENT_LOOKUP = [
+    "com.microsoft.azure.trident.spark.sql.SparkCatalogHelper.getDatabaseMetadata",
+    "com.microsoft.azure.trident.spark.sql.SparkCatalogHelper.resolveDefaultNamespace",
+] + DRIVER_ANALYSIS
+FABRIC_READ = [
+    "com.microsoft.fabric.spark.catalog.onelake.UserContextOnelakePbiObjectsResolver.getArtifact",
+    "com.microsoft.fabric.spark.catalog.OnelakeExternalCatalog.databaseExists",
+]
+RESOLVE_ARTIFACT = (
+    "com.microsoft.fabric.spark.catalog.onelake.V1TableApiClientImpl.resolveArtifact"
+)
+
+
+@pytest.mark.parametrize(
+    "outer, completion, socket, retry",
+    [
+        (
+            TRIDENT_LOOKUP,
+            FABRIC_READ + TRIDENT_LOOKUP,
+            [RESOLVE_ARTIFACT] + FABRIC_READ + TRIDENT_LOOKUP,
+            True,
+        ),
+        (TRIDENT_LOOKUP, FABRIC_READ + TRIDENT_LOOKUP, [RESOLVE_ARTIFACT] + TRIDENT_LOOKUP, False),
+        (
+            TRIDENT_LOOKUP,
+            FABRIC_READ + POST_COMMIT,
+            [RESOLVE_ARTIFACT] + FABRIC_READ + TRIDENT_LOOKUP,
+            False,
+        ),
+        (
+            TRIDENT_LOOKUP,
+            FABRIC_READ + TRIDENT_LOOKUP,
+            [RESOLVE_ARTIFACT] + FABRIC_READ + TRIDENT_LOOKUP[:-1] + ["example.NestedCommand.run"],
+            False,
+        ),
+        (
+            TRIDENT_LOOKUP[:2] + POST_COMMIT,
+            FABRIC_READ + TRIDENT_LOOKUP,
+            [RESOLVE_ARTIFACT] + FABRIC_READ + TRIDENT_LOOKUP,
+            False,
+        ),
+    ],
+)
+def test_wrapped_metadata_timeout_retries_only_the_same_prewrite_lookup(
+    session, outer, completion, socket, retry
+):
+    wrapper = _spark_failure(outer, "Failed to get database metadata: Read timed out")
+    root = wrapper.java_exception
+    root.getClass.return_value.getName.return_value = "java.lang.IllegalStateException"
+    root.getMessage.return_value = "Failed to get database metadata"
+    cause = _spark_failure(completion).java_exception
+    cause.getClass.return_value.getName.return_value = "java.util.concurrent.CompletionException"
+    timeout = _spark_failure(socket).java_exception
+    timeout.getClass.return_value.getName.return_value = "java.net.SocketTimeoutException"
+    root.getCause.return_value = cause
+    cause.getCause.return_value = timeout
+    session.verify.side_effect = UnverifiedDeltaWrite("unverified commit")
+
+    if retry:
+        _run(session, [wrapper, mock.Mock()])
+        assert session.sql == [TAGGED, TAGGED]
+        session.verify.assert_not_called()
+    else:
+        with pytest.raises(DbtRuntimeError, match="unverified commit.*not run again"):
+            _run(session, [wrapper])
+        assert session.sql == [TAGGED]
+
+
 def test_ineligible_receipt_option_is_removed():
     spark = mock.Mock()
     spark._jsparkSession.sessionState.side_effect = RuntimeError("unavailable")

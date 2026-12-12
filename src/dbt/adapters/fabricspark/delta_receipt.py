@@ -146,8 +146,15 @@ class DeltaReceipt:
             if self._versions(spark, self.target):
                 raise UnverifiedDeltaWrite("A newer Delta commit follows this replacement")
             return None
-        detail = spark.sql(f"DESCRIBE DETAIL {self.target}").head()
-        stale = self._mismatch(spark, head, detail)
+        binding, table_id = self._catalog_table(spark)
+        location = binding.location().toString()
+        # A path literal avoids a second named-table lookup in Fabric's Delta SQL parser.
+        detail = spark.sql("DESCRIBE DETAIL {location}", location=location).head()
+        if detail is None or not table_id or detail.id != table_id or detail.location != location:
+            raise UnverifiedDeltaWrite(
+                "Resolved table ID or location does not match the Delta table"
+            )
+        stale = self._mismatch(spark, head, detail, binding.identifier())
         physical = "delta." + _quoted(detail.location)
         if (
             head.operation != _RTAS
@@ -191,8 +198,30 @@ class DeltaReceipt:
                 return "the query reads the target"
         return None
 
-    def _mismatch(self, spark: SparkSession, head, detail) -> Optional[str]:
+    def _catalog_table(self, spark: SparkSession):
+        plan = spark.table(self.target)._jdf.queryExecution().analyzed()
+        while plan.getClass().getSimpleName() == "SubqueryAlias":
+            plan = plan.child()
+        if plan.getClass().getSimpleName() == "LogicalRelation":
+            catalog_table = plan.catalogTable()
+            table_id = plan.relation().location().metadata().id()
+        elif plan.getClass().getSimpleName() == "DataSourceV2Relation":
+            catalog_table = plan.table().catalogTable()
+            table_id = plan.table().initialSnapshot().metadata().id()
+        else:
+            raise UnverifiedDeltaWrite("Target did not resolve to a catalog-backed Delta table")
+        if catalog_table.isEmpty():
+            raise UnverifiedDeltaWrite("No resolved catalog identifier")
+        return catalog_table.get(), table_id
+
+    def _mismatch(self, spark: SparkSession, head, detail, identifier) -> Optional[str]:
         params = head.operationParameters
+        recorded = json.loads(params["properties"])
+        physical = dict(detail.properties)
+        # Fabric can add the adaptive file-size setting without including it in commitInfo.
+        # The full set, including this setting, must still match the external catalog below.
+        if "delta.targetFileSize.adaptive" not in recorded:
+            physical.pop("delta.targetFileSize.adaptive", None)
         if (
             detail.format != "delta"
             or not detail.id
@@ -200,30 +229,17 @@ class DeltaReceipt:
             or params.get("isManaged") != "true"
             or detail.partitionColumns != self.partitions
             or json.loads(params["partitionBy"]) != self.partitions
-            or json.loads(params["properties"]) != detail.properties
+            or recorded != physical
             or any(feature.startswith("icebergCompat") for feature in detail.tableFeatures)
             or any(key.startswith("delta.universalFormat.") for key in detail.properties)
         ):
-            return "Delta metadata does not match a supported managed replacement"
+            raise UnverifiedDeltaWrite(
+                "Delta metadata does not match a supported managed replacement"
+            )
 
-        # A Delta-backed DESCRIBE can reconstruct a current schema from the log even
-        # when the metastore is stale. Use the resolved identifier for an external catalog read.
-        plan = spark.table(self.target)._jdf.queryExecution().analyzed()
-        while plan.getClass().getSimpleName() == "SubqueryAlias":
-            plan = plan.child()
-        if plan.getClass().getSimpleName() == "LogicalRelation":
-            catalog_table = plan.catalogTable()
-        elif plan.getClass().getSimpleName() == "DataSourceV2Relation":
-            catalog_table = plan.table().catalogTable()
-        else:
-            return "Target did not resolve to a catalog-backed Delta table"
-        if catalog_table.isEmpty():
-            return "No resolved catalog identifier"
-        raw = (
-            spark._jsparkSession.sessionState()
-            .catalog()
-            .getTableRawMetadata(catalog_table.get().identifier())
-        )
+        raw = spark._jsparkSession.sessionState().catalog().getTableRawMetadata(identifier)
+        if raw.location().toString() != detail.location:
+            raise UnverifiedDeltaWrite("Catalog binding changed during receipt verification")
         schema = (
             spark.read.format("delta")
             .option("versionAsOf", head.version)
@@ -247,7 +263,6 @@ class DeltaReceipt:
             raw.provider().isEmpty()
             or raw.provider().get().lower() != "delta"
             or raw.tableType().name() != "MANAGED"
-            or raw.location().toString() != detail.location
             or raw.comment().isDefined()
             or (
                 catalog_partitions.nonEmpty()

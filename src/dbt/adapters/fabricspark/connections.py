@@ -580,6 +580,7 @@ class FabricSparkConnectionManager(SQLConnectionManager):
             backpressure = getattr(self, "_backpressure", None)
             deadline = None
             receipt = None
+            last_error = None
             receipt_requested = is_session and RECEIPT_OPTION in sql
             if receipt_requested:
                 if bindings:
@@ -590,9 +591,12 @@ class FabricSparkConnectionManager(SQLConnectionManager):
             while True:
                 try:
                     with backpressure.permit() if backpressure else nullcontext():
+                        if deadline is not None and time.monotonic() > deadline:
+                            break
                         cursor.execute(sql, bindings)
                     return
                 except Exception as e:
+                    last_error = e
                     if self.retries_disabled():
                         raise
 
@@ -670,6 +674,7 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     )
                     time.sleep(delay)
                     attempt += 1
+            raise last_error
 
         connection = self.get_thread_connection()
         if auto_begin and connection.transaction_open is False:

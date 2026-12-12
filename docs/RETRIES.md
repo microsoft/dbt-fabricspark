@@ -40,8 +40,11 @@ analysis_retry_window_seconds: 3600
 These failures are retried without Delta history checks, with up to
 `analysis_retry_max_attempts` total submissions. No retry starts if its delay
 would end later than `analysis_retry_window_seconds` after the first such
-failure. Delays are jittered between half of and the full capped exponential
-delay from `job_retry_initial_wait_seconds` and `job_retry_max_wait_seconds`.
+failure. The window is checked again just before each resubmission, after any
+backpressure wait, so a late wake-up never starts a statement outside it.
+Statements already running are never cancelled. Delays are jittered between
+half of and the full capped exponential delay from
+`job_retry_initial_wait_seconds` and `job_retry_max_wait_seconds`.
 A statement keeps one attempt count across its failures, so any other failure
 keeps its own limit, receipt checks and fail-closed behavior. The two budgets
 never add up or multiply. `enable_job_retry: false` or `analysis_retry: false`
@@ -49,17 +52,22 @@ disables this path.
 
 Two further controls reduce catalog load; both are on by default:
 
-- `namespace_cache` runs each `CREATE ... IF NOT EXISTS` namespace statement once
-  per dbt invocation. Concurrent callers wait for the running statement and share
-  its outcome. Failures are not remembered. Any `DROP DATABASE|SCHEMA|NAMESPACE`
-  statement or schema-not-found error clears the cache, so the next statement
-  runs for real.
+- `namespace_cache` runs `CREATE ... IF NOT EXISTS` once per namespace per dbt
+  invocation. A statement qualifies only if, apart from dbt query comments, it
+  is exactly one such statement with plain or backtick-quoted name parts.
+  Namespaces are compared by those exact name parts. Concurrent callers wait
+  for the running statement and share its outcome. Failures are not remembered.
+  Any `DROP DATABASE|SCHEMA|NAMESPACE` statement or schema-not-found error
+  clears the cache, so the next statement runs for real. A `USE` or
+  `SET CATALOG|SCHEMA` statement turns the cache off for the rest of the
+  invocation.
 - `catalog_backpressure` halves the number of statements submitted concurrently
   after each catalog failure of the kinds above, down to
-  `catalog_backpressure_min_concurrency` (default 16). Every
-  `catalog_backpressure_restore_seconds` (default 120) without another such
-  failure, it doubles the limit until it reaches `threads`. Running statements
-  are never interrupted, and each change is logged.
+  `catalog_backpressure_min_concurrency` (default 16). The limit doubles, up to
+  `threads`, only after `catalog_backpressure_restore_seconds` (default 120)
+  without another such failure and at least as many successful statements as
+  the current limit. Running statements are never interrupted, and each change
+  is logged.
 
 ## Delta table replacements in session mode
 

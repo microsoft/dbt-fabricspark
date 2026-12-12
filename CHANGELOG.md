@@ -11,12 +11,13 @@
   `analysis_retry_window_seconds` of the first failure (default 3600). They use jittered backoff
   between the `job_retry_*_wait_seconds` limits. Set `analysis_retry: false` to opt out. See
   [retries](docs/RETRIES.md).
-- Each `CREATE ... IF NOT EXISTS` namespace statement runs once per dbt invocation; concurrent
-  callers share the outcome. Set `namespace_cache: false` to opt out.
+- `CREATE ... IF NOT EXISTS` runs once per namespace per dbt invocation, ignoring dbt query
+  comments; concurrent callers share the outcome. Set `namespace_cache: false` to opt out.
 - After a catalog-pressure failure, the adapter halves the number of concurrently submitted
   statements, down to `catalog_backpressure_min_concurrency` (default 16). It doubles the limit
-  again after each `catalog_backpressure_restore_seconds` (default 120) without another failure.
-  Set `catalog_backpressure: false` to opt out.
+  again only after `catalog_backpressure_restore_seconds` (default 120) without another failure
+  and as many successful statements as the current limit. Set `catalog_backpressure: false` to
+  opt out.
 
 ## v1.13.16
 

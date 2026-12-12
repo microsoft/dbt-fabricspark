@@ -1,4 +1,5 @@
 import threading
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
@@ -6,7 +7,11 @@ from unittest import mock
 import pytest
 from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
 
-from dbt.adapters.fabricspark.catalog_pressure import CatalogBackpressure, NamespaceCache
+from dbt.adapters.fabricspark.catalog_pressure import (
+    CatalogBackpressure,
+    NamespaceCache,
+    namespace_key,
+)
 from dbt.adapters.fabricspark.connections import FabricSparkConnectionManager
 from dbt.adapters.fabricspark.delta_receipt import (
     RECEIPT_OPTION,
@@ -535,7 +540,13 @@ def test_unmarked_session_replace_keeps_configured_retry(session, monkeypatch):
 
 PRE_WRITE = MessageRetryPolicy(("timed out",), 2, 30, 60, 8, 3600)
 FUTURE_TIMEOUT = "java.util.concurrent.TimeoutException: Future timed out after [60 seconds]"
-ENSURE = "create database if not exists `insights_raw`.`dbo`"
+
+
+def _dbt(sql, node="model.p.a"):
+    return f'/* {{"app": "dbt", "target_name": "fabric-fabric", "node_id": "{node}"}} */\n{sql}'
+
+
+ENSURE = _dbt("create database if not exists insights_raw.dbo")
 
 
 def test_prewrite_catalog_failures_retry_without_history_checks(session):
@@ -574,6 +585,46 @@ def test_prewrite_retries_stop_at_the_attempt_cap_or_window(session, window, sub
     session.verify.assert_not_called()
 
 
+@pytest.mark.parametrize("oversleep, admission_wait", [(100, 0), (0, 100)])
+def test_prewrite_retry_never_starts_after_the_window(session, oversleep, admission_wait):
+    session.manager._job_retry_policy = replace(PRE_WRITE, pre_write_window_seconds=100)
+    now = [0.0]
+    admissions = []
+
+    class SlowAdmission:
+        @contextmanager
+        def permit(self):
+            if admissions:
+                now[0] += admission_wait
+            admissions.append("in")
+            try:
+                yield
+            finally:
+                admissions.append("out")
+
+        def signal(self):
+            pass
+
+    session.manager._backpressure = SlowAdmission()
+    session.spark.sql.side_effect = [
+        _spark_failure(FUTURE_WAIT + DRIVER_ANALYSIS, FUTURE_TIMEOUT),
+        mock.Mock(),
+    ]
+    with (
+        mock.patch("dbt.adapters.fabricspark.message_retry.random.uniform", lambda _, cap: cap),
+        mock.patch("dbt.adapters.fabricspark.connections.time.monotonic", lambda: now[0]),
+        mock.patch(
+            "dbt.adapters.fabricspark.connections.time.sleep",
+            side_effect=lambda delay: now.__setitem__(0, now[0] + delay + oversleep),
+        ),
+        pytest.raises(Exception, match="Future timed out"),
+    ):
+        session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
+
+    assert session.spark.sql.call_count == 1
+    assert admissions == ["in", "out", "in", "out"]
+
+
 def test_later_unproven_failure_keeps_receipt_checks_and_the_shared_count(session):
     session.manager._job_retry_policy = PRE_WRITE
     session.verify.return_value = None
@@ -604,8 +655,12 @@ def test_namespace_statement_runs_once_per_invocation():
     manager = _manager(cursor)
     manager._namespace_cache = NamespaceCache()
     threads = [
-        threading.Thread(target=manager.add_query, args=(ENSURE,), kwargs={"auto_begin": False})
-        for _ in range(8)
+        threading.Thread(
+            target=manager.add_query,
+            args=(_dbt("create database if not exists insights_raw.dbo", f"model.p.m{i}"),),
+            kwargs={"auto_begin": False},
+        )
+        for i in range(8)
     ]
     for thread in threads:
         thread.start()
@@ -613,8 +668,25 @@ def test_namespace_statement_runs_once_per_invocation():
     for thread in threads:
         thread.join(5)
 
-    manager.add_query(f"  {ENSURE};", auto_begin=False)
+    manager.add_query(
+        "create database if not exists `insights_raw`.`dbo`; /* dbt */", auto_begin=False
+    )
     assert cursor.execute.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "sql, key",
+    [
+        (ENSURE, ("insights_raw", "dbo")),
+        ("create schema if not exists `ws`.lh.`a  b`", ("ws", "lh", "a  b")),
+        ("create schema if not exists `a b`", ("a b",)),
+        (ENSURE + "; drop table t", None),
+        (ENSURE + " -- trailing", None),
+        ("create schema if not exists a location 'x'", None),
+    ],
+)
+def test_only_a_complete_namespace_statement_has_a_namespace_identity(sql, key):
+    assert namespace_key(sql) == key
 
 
 @pytest.mark.parametrize(
@@ -624,7 +696,8 @@ def test_namespace_statement_runs_once_per_invocation():
             (ENSURE, None),
             ("select * from `insights_raw`.`dbo`.`t`", "[SCHEMA_NOT_FOUND] `dbo` cannot be found"),
         ],
-        [(ENSURE, None), ("drop database if exists `insights_raw`.`dbo` cascade", None)],
+        [(ENSURE, None), (_dbt("drop database if exists insights_raw.dbo cascade"), None)],
+        [(ENSURE, None), (_dbt("use insights_raw"), None)],
         [(ENSURE, "syntax error")],
     ],
 )
@@ -647,7 +720,7 @@ def test_namespace_cache_never_hides_a_missing_namespace(steps):
     cursor.execute.assert_called_once()
 
 
-def test_backpressure_halves_to_the_floor_and_restores_after_quiet_periods():
+def test_backpressure_restores_only_after_successful_progress():
     now = [0.0]
     limiter = CatalogBackpressure(64, 16, 120, clock=lambda: now[0])
     limiter.signal()
@@ -655,11 +728,22 @@ def test_backpressure_halves_to_the_floor_and_restores_after_quiet_periods():
     limiter.signal()
     limiter.signal()
     assert limiter.limit == 16
-    now[0] = 119
+    for _ in range(16):
+        with pytest.raises(RuntimeError), limiter.permit():
+            raise RuntimeError("statement failed")
+    stuck = [limiter.permit() for _ in range(16)]
+    for permit in stuck:
+        permit.__enter__()
+    now[0] = 10_000
     assert limiter.limit == 16
-    now[0] = 120
+    for permit in stuck:
+        permit.__exit__(None, None, None)
     assert limiter.limit == 32
-    now[0] = 240
+    for _ in range(32):
+        with limiter.permit():
+            pass
+    assert limiter.limit == 32
+    now[0] += 120
     assert limiter.limit == 64
 
 

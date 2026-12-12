@@ -20,6 +20,47 @@ exponential backoff; non-matching failures return immediately without retrying.
 Use narrow patterns because replaying a non-idempotent SQL statement or API
 operation can produce duplicate effects.
 
+## Catalog failures before a write
+
+A retryable failure gets a separate, larger budget when the adapter can prove
+that resubmitting the statement cannot repeat a write:
+
+- In session mode, the Spark stack shows the failure happened while the driver's
+  top-level analysis read the OneLake catalog, before the command ran (see the
+  next section).
+- The statement is `CREATE DATABASE|SCHEMA|NAMESPACE IF NOT EXISTS`, which is
+  idempotent.
+
+```yaml
+analysis_retry: true
+analysis_retry_max_attempts: 8
+analysis_retry_window_seconds: 3600
+```
+
+These failures are retried without Delta history checks, with up to
+`analysis_retry_max_attempts` total submissions. No retry starts if its delay
+would end later than `analysis_retry_window_seconds` after the first such
+failure. Delays are jittered between half of and the full capped exponential
+delay from `job_retry_initial_wait_seconds` and `job_retry_max_wait_seconds`.
+A statement keeps one attempt count across its failures, so any other failure
+keeps its own limit, receipt checks and fail-closed behavior. The two budgets
+never add up or multiply. `enable_job_retry: false` or `analysis_retry: false`
+disables this path.
+
+Two further controls reduce catalog load; both are on by default:
+
+- `namespace_cache` runs each `CREATE ... IF NOT EXISTS` namespace statement once
+  per dbt invocation. Concurrent callers wait for the running statement and share
+  its outcome. Failures are not remembered. Any `DROP DATABASE|SCHEMA|NAMESPACE`
+  statement or schema-not-found error clears the cache, so the next statement
+  runs for real.
+- `catalog_backpressure` halves the number of statements submitted concurrently
+  after each catalog failure of the kinds above, down to
+  `catalog_backpressure_min_concurrency` (default 16). Every
+  `catalog_backpressure_restore_seconds` (default 120) without another such
+  failure, it doubles the limit until it reaches `threads`. Running statements
+  are never interrupted, and each change is logged.
+
 ## Delta table replacements in session mode
 
 With `method: session`, a `table` model with `file_format: delta` and no custom
@@ -35,9 +76,11 @@ the model without running the statement again. When a tagged statement fails
 with an error that a rule above would retry:
 
 - If the Spark stack shows the failure happened while resolving relations in the
-  catalog, before the command ran, the statement is retried as usual. This includes
-  `Failed to get database metadata` when the linked socket timeout and the wrapper
-  both identify the same top-level OneLake lookup. The message alone is not enough.
+  catalog, before the command ran, the statement is retried under the budget above
+  (or as usual when `analysis_retry` is off). This includes a `Future timed out`
+  catalog metadata wait and `Failed to get database metadata` when the linked
+  socket timeout and the wrapper both identify the same top-level OneLake lookup.
+  The message alone is not enough.
 - Otherwise the adapter first reads the table's Delta history and catalog
   record, retrying those reads with jittered backoff up to the same attempt limit.
   - The latest commit carries the tag and the catalog matches it: the model

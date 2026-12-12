@@ -86,7 +86,7 @@ def _driver_lookup(throwable) -> list[str]:
 
 def _is_catalog_read(lookup: list[str]) -> bool:
     for i, frame in enumerate(lookup):
-        if frame.endswith(
+        if frame == _CATALOG + "metadata.Helpers$.await" or frame.endswith(
             (".AzureStorageHandler.listPaths", ".UserContextOnelakePbiObjectsResolver.getArtifact")
         ):
             return any(

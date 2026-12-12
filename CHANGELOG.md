@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.13.17
+
+### Bug Fixes
+
+- A catalog failure proven to precede any write is retried directly, without Delta history
+  checks. This covers OneLake catalog reads during analysis, including `Future timed out`
+  metadata waits, and idempotent `CREATE DATABASE|SCHEMA|NAMESPACE IF NOT EXISTS` statements.
+  These retries allow `analysis_retry_max_attempts` total attempts (default 8) within
+  `analysis_retry_window_seconds` of the first failure (default 3600). They use jittered backoff
+  between the `job_retry_*_wait_seconds` limits. Set `analysis_retry: false` to opt out. See
+  [retries](docs/RETRIES.md).
+- Each `CREATE ... IF NOT EXISTS` namespace statement runs once per dbt invocation; concurrent
+  callers share the outcome. Set `namespace_cache: false` to opt out.
+- After a catalog-pressure failure, the adapter halves the number of concurrently submitted
+  statements, down to `catalog_backpressure_min_concurrency` (default 16). It doubles the limit
+  again after each `catalog_backpressure_restore_seconds` (default 120) without another failure.
+  Set `catalog_backpressure: false` to opt out.
+
 ## v1.13.16
 
 ### Bug Fixes

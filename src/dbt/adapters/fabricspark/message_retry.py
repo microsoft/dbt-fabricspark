@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import random
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -29,6 +30,8 @@ class MessageRetryPolicy:
     max_retries: int = 0
     initial_wait_seconds: float = 30.0
     max_wait_seconds: float = 300.0
+    pre_write_max_attempts: int = 0
+    pre_write_window_seconds: float = 0.0
 
     @classmethod
     def disabled(cls) -> MessageRetryPolicy:
@@ -58,16 +61,27 @@ class MessageRetryPolicy:
                 f"job_retry_max_wait_seconds; got {initial_wait} > {max_wait}"
             )
 
+        pre_write_attempts, pre_write_window = 0, 0.0
+        if getattr(credentials, "analysis_retry", True):
+            pre_write_attempts = int(getattr(credentials, "analysis_retry_max_attempts", 8))
+            pre_write_window = float(getattr(credentials, "analysis_retry_window_seconds", 3600.0))
+
         return cls(
             patterns=tuple(patterns),
             max_retries=max_attempts - 1,
             initial_wait_seconds=initial_wait,
             max_wait_seconds=max_wait,
+            pre_write_max_attempts=pre_write_attempts,
+            pre_write_window_seconds=pre_write_window,
         )
 
     @property
     def enabled(self) -> bool:
         return bool(self.patterns) and self.max_retries > 0
+
+    @property
+    def pre_write_enabled(self) -> bool:
+        return self.pre_write_max_attempts > 0
 
     def matches(self, exc: BaseException) -> str | None:
         text = str(exc)
@@ -85,3 +99,7 @@ class MessageRetryPolicy:
             self.initial_wait_seconds * (2 ** (normalized_attempt - 1)),
             self.max_wait_seconds,
         )
+
+    def jittered_delay_for_attempt(self, attempt: int) -> float:
+        cap = self.delay_for_attempt(attempt)
+        return random.uniform(cap / 2, cap)

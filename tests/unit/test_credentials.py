@@ -377,6 +377,11 @@ class TestJobRetryFields:
             ),
             ({"job_retry_on_messages": [""]}, "non-empty"),
             ({"job_retry_on_messages": ["re:["]}, "Invalid"),
+            ({"analysis_retry": "true"}, "analysis_retry must be true or false"),
+            ({"analysis_retry_max_attempts": 0}, "analysis_retry_max_attempts"),
+            ({"catalog_backpressure_min_concurrency": True}, "catalog_backpressure_min"),
+            ({"analysis_retry_window_seconds": float("inf")}, "analysis_retry_window"),
+            ({"catalog_backpressure_restore_seconds": 0}, "catalog_backpressure_restore"),
         ],
     )
     def test_invalid_values(self, kwargs, message) -> None:

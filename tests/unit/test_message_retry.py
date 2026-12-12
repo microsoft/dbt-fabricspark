@@ -28,6 +28,11 @@ def test_disabled_flag_disables_retry() -> None:
     assert not policy.enabled
 
 
+@pytest.mark.parametrize("overrides", [{"enable_job_retry": False}, {"analysis_retry": False}])
+def test_opt_outs_disable_the_pre_write_budget(overrides) -> None:
+    assert not MessageRetryPolicy.for_job_retry(_credentials(**overrides)).pre_write_enabled
+
+
 def test_regex_and_substring_matching() -> None:
     policy = MessageRetryPolicy.for_job_retry(
         _credentials(

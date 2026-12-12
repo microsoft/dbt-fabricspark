@@ -1,10 +1,12 @@
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
 
+from dbt.adapters.fabricspark.catalog_pressure import CatalogBackpressure, NamespaceCache
 from dbt.adapters.fabricspark.connections import FabricSparkConnectionManager
 from dbt.adapters.fabricspark.delta_receipt import (
     RECEIPT_OPTION,
@@ -219,6 +221,14 @@ POST_COMMIT = [
     "org.apache.spark.sql.delta.hooks.UpdateCatalog$.replaceTable",
     "org.apache.spark.sql.delta.commands.CreateDeltaTableCommand.runPostCommitUpdates",
 ] + DRIVER_ANALYSIS[3:]
+FUTURE_WAIT = [
+    "scala.concurrent.Await$.result",
+    "com.microsoft.fabric.spark.catalog.metadata.Helpers$.await",
+    "com.microsoft.fabric.spark.catalog.metadata.DefaultSchemaMetadataManager.getSchema",
+    "com.microsoft.fabric.spark.catalog.OnelakeExternalCatalog.databaseExists",
+    "org.apache.spark.sql.catalyst.catalog.SessionCatalog.requireDbExists",
+    "org.apache.spark.sql.execution.datasources.v2.V2SessionCatalog.loadTable",
+]
 
 
 def _spark_failure(frames, message="catalog request timed out"):
@@ -252,6 +262,8 @@ def _spark_failure(frames, message="catalog request timed out"):
         (PATH_READ + DRIVER_ANALYSIS[:-1] + ["example.Command.run"], False),
         (PATH_READ + ["example.UpdateCatalog.updateSchema"] + DRIVER_ANALYSIS, False),
         (POST_COMMIT, False),
+        (FUTURE_WAIT + DRIVER_ANALYSIS, True),
+        (FUTURE_WAIT + DRIVER_ANALYSIS[:-1] + ["example.Command.run"], False),
     ],
 )
 def test_initial_catalog_lookup_requires_the_driver_analysis_stack(frames, expected):
@@ -519,3 +531,161 @@ def test_unmarked_session_replace_keeps_configured_retry(session, monkeypatch):
     assert session.spark.sql.call_count == 2
     sleep.assert_called_once_with(30.0)
     session.spark._jsparkSession.sessionState.assert_not_called()
+
+
+PRE_WRITE = MessageRetryPolicy(("timed out",), 2, 30, 60, 8, 3600)
+FUTURE_TIMEOUT = "java.util.concurrent.TimeoutException: Future timed out after [60 seconds]"
+ENSURE = "create database if not exists `insights_raw`.`dbo`"
+
+
+def test_prewrite_catalog_failures_retry_without_history_checks(session):
+    session.manager._job_retry_policy = PRE_WRITE
+    session.manager._backpressure = CatalogBackpressure(64, 16, 120)
+    pool = _spark_failure(ARTIFACT_READ + DRIVER_ANALYSIS, "pool lease timed out")
+    future = _spark_failure(FUTURE_WAIT + DRIVER_ANALYSIS, FUTURE_TIMEOUT)
+
+    _run(session, [pool, future, future, future, mock.Mock()])
+
+    assert session.sql == [TAGGED] * 5
+    session.verify.assert_not_called()
+    delays = [call.args[0] for call in session.sleep.call_args_list]
+    assert 15 <= delays[0] <= 30 and all(30 <= delay <= 60 for delay in delays[1:])
+    assert session.manager._backpressure.limit == 16
+
+
+@pytest.mark.parametrize("window, submissions", [(3600, 8), (100, 3)])
+def test_prewrite_retries_stop_at_the_attempt_cap_or_window(session, window, submissions):
+    session.manager._job_retry_policy = replace(PRE_WRITE, pre_write_window_seconds=window)
+    future = _spark_failure(FUTURE_WAIT + DRIVER_ANALYSIS, FUTURE_TIMEOUT)
+    now = [0.0]
+    session.spark.sql.side_effect = [future] * 9
+    with (
+        mock.patch("dbt.adapters.fabricspark.message_retry.random.uniform", lambda _, cap: cap),
+        mock.patch("dbt.adapters.fabricspark.connections.time.monotonic", lambda: now[0]),
+        mock.patch(
+            "dbt.adapters.fabricspark.connections.time.sleep",
+            side_effect=lambda delay: now.__setitem__(0, now[0] + delay),
+        ),
+        pytest.raises(Exception, match="Future timed out"),
+    ):
+        session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
+
+    assert session.spark.sql.call_count == submissions
+    session.verify.assert_not_called()
+
+
+def test_later_unproven_failure_keeps_receipt_checks_and_the_shared_count(session):
+    session.manager._job_retry_policy = PRE_WRITE
+    session.verify.return_value = None
+    future = _spark_failure(FUTURE_WAIT + DRIVER_ANALYSIS, FUTURE_TIMEOUT)
+
+    with pytest.raises(Exception, match="timed out"):
+        _run(session, [future, future, future, _spark_failure(POST_COMMIT), mock.Mock()])
+
+    assert session.sql == [TAGGED] * 4
+    session.verify.assert_called_once_with("first")
+
+
+def test_idempotent_namespace_statement_uses_the_prewrite_budget():
+    cursor = mock.Mock()
+    cursor.execute.side_effect = [RuntimeError(FUTURE_TIMEOUT)] * 4 + [None]
+    manager = _manager(cursor, policy=PRE_WRITE)
+
+    with mock.patch("dbt.adapters.fabricspark.connections.time.sleep"):
+        manager.add_query(ENSURE, auto_begin=False)
+
+    assert cursor.execute.call_count == 5
+
+
+def test_namespace_statement_runs_once_per_invocation():
+    release = threading.Event()
+    cursor = mock.Mock()
+    cursor.execute.side_effect = lambda *_: release.wait(5)
+    manager = _manager(cursor)
+    manager._namespace_cache = NamespaceCache()
+    threads = [
+        threading.Thread(target=manager.add_query, args=(ENSURE,), kwargs={"auto_begin": False})
+        for _ in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    release.set()
+    for thread in threads:
+        thread.join(5)
+
+    manager.add_query(f"  {ENSURE};", auto_begin=False)
+    assert cursor.execute.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [
+            (ENSURE, None),
+            ("select * from `insights_raw`.`dbo`.`t`", "[SCHEMA_NOT_FOUND] `dbo` cannot be found"),
+        ],
+        [(ENSURE, None), ("drop database if exists `insights_raw`.`dbo` cascade", None)],
+        [(ENSURE, "syntax error")],
+    ],
+)
+def test_namespace_cache_never_hides_a_missing_namespace(steps):
+    cursor = mock.Mock()
+    manager = _manager(cursor, policy=MessageRetryPolicy.disabled())
+    manager._namespace_cache = NamespaceCache()
+    for sql, error in steps:
+        cursor.execute.side_effect = RuntimeError(error) if error else None
+        if error:
+            with pytest.raises(DbtRuntimeError, match=r"(?i)schema_not_found|syntax"):
+                manager.add_query(sql, auto_begin=False)
+        else:
+            manager.add_query(sql, auto_begin=False)
+    cursor.execute.side_effect = None
+    cursor.execute.reset_mock()
+
+    manager.add_query(ENSURE, auto_begin=False)
+
+    cursor.execute.assert_called_once()
+
+
+def test_backpressure_halves_to_the_floor_and_restores_after_quiet_periods():
+    now = [0.0]
+    limiter = CatalogBackpressure(64, 16, 120, clock=lambda: now[0])
+    limiter.signal()
+    assert limiter.limit == 32
+    limiter.signal()
+    limiter.signal()
+    assert limiter.limit == 16
+    now[0] = 119
+    assert limiter.limit == 16
+    now[0] = 120
+    assert limiter.limit == 32
+    now[0] = 240
+    assert limiter.limit == 64
+
+
+def test_backpressure_blocks_beyond_the_limit_and_releases_failed_statements():
+    limiter = CatalogBackpressure(2, 1, 3600)
+    limiter.signal()
+    with pytest.raises(RuntimeError), limiter.permit():
+        raise RuntimeError("statement failed")
+    held, release, acquired = threading.Event(), threading.Event(), threading.Event()
+
+    def hold():
+        with limiter.permit():
+            held.set()
+            release.wait(5)
+
+    def wait_for_permit():
+        with limiter.permit():
+            acquired.set()
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(5)
+    waiter = threading.Thread(target=wait_for_permit)
+    waiter.start()
+    assert not acquired.wait(0.2)
+    release.set()
+    assert acquired.wait(5)
+    holder.join(5)
+    waiter.join(5)

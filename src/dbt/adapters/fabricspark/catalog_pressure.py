@@ -9,7 +9,11 @@ from typing import Callable, Iterator
 from dbt_common.exceptions import DbtRuntimeError
 
 from dbt.adapters.events.logging import AdapterLogger
-from dbt.adapters.fabricspark._sql_utils import strip_block_comments
+from dbt.adapters.fabricspark._sql_utils import (
+    _block_comment_end,
+    _quoted_end,
+    strip_block_comments,
+)
 
 logger = AdapterLogger("Microsoft Fabric-Spark")
 
@@ -19,7 +23,7 @@ _ENSURE = re.compile(
     rf"({_IDENTIFIER}(?:\s*\.\s*{_IDENTIFIER})*)\s*;?",
     re.IGNORECASE,
 )
-_DROP = re.compile(r"drop\s+(?:database|schema|namespace)\s", re.IGNORECASE)
+_DROP = re.compile(r"drop\s+(?:database|schema|namespace)\b", re.IGNORECASE)
 _CONTEXT = re.compile(
     r"(?:use|set\s+(?:catalog|schema|database|namespace)|set\s+spark\.sql\.defaultcatalog)\b",
     re.IGNORECASE,
@@ -43,6 +47,28 @@ def namespace_key(sql: str) -> tuple[str, ...] | None:
 
 def is_namespace_ensure(sql: str) -> bool:
     return namespace_key(sql) is not None
+
+
+def _without_comments(sql: str) -> str:
+    """Return ``sql`` without block or line comments, keeping quoted text and hints."""
+    text = strip_block_comments(sql)
+    parts: list[str] = []
+    start = index = 0
+    while index < len(text):
+        if text[index] in "'\"`":
+            index = _quoted_end(text, index)
+        elif text.startswith("/*", index):
+            end = _block_comment_end(text, index)
+            index = len(text) if end is None else end
+        elif text.startswith("--", index):
+            parts.append(text[start:index])
+            while index < len(text) and text[index] not in "\r\n":
+                index += 1
+            start = index
+        else:
+            index += 1
+    parts.append(text[start:])
+    return "".join(parts).strip()
 
 
 class _Flight:
@@ -87,6 +113,11 @@ class NamespaceCache:
         assert flight is not None
         if not leader:
             flight.done.wait()
+            with self._lock:
+                current = flight.generation == self._generation and not self._disabled
+            if not current:
+                yield False
+                return
             if flight.error is not None:
                 raise DbtRuntimeError(
                     f"Concurrent ensure of namespace {name} failed: {flight.error}"
@@ -104,16 +135,18 @@ class NamespaceCache:
                     self._known.add(key)
         finally:
             with self._lock:
-                self._flights.pop(key, None)
+                if self._flights.get(key) is flight:
+                    del self._flights[key]
             flight.done.set()
 
     def observe(self, sql: str, error: BaseException | None) -> None:
         missing = error is not None and any(marker in str(error).lower() for marker in _MISSING)
-        statement = strip_block_comments(sql)
+        statement = _without_comments(sql)
         context = _CONTEXT.match(statement) is not None
         if missing or context or _DROP.match(statement):
             with self._lock:
                 self._known.clear()
+                self._flights.clear()
                 self._generation += 1
                 self._disabled = self._disabled or context
 

@@ -31,6 +31,8 @@ that resubmitting the statement cannot repeat a write:
 - The statement is `CREATE DATABASE|SCHEMA|NAMESPACE IF NOT EXISTS`, which is
   idempotent.
 
+A failure that only `retry_all` would retry does not qualify.
+
 ```yaml
 analysis_retry: true
 analysis_retry_max_attempts: 8
@@ -56,7 +58,8 @@ Two further controls reduce catalog load; both are on by default:
   invocation. A statement qualifies only if, apart from dbt query comments, it
   is exactly one such statement with plain or backtick-quoted name parts.
   Namespaces are compared by those exact name parts. Concurrent callers wait
-  for the running statement and share its outcome. Failures are not remembered.
+  for the running statement and share its outcome unless the cache is cleared
+  meanwhile. Failures are not remembered.
   Any `DROP DATABASE|SCHEMA|NAMESPACE` statement or schema-not-found error
   clears the cache, so the next statement runs for real. A `USE` or
   `SET CATALOG|SCHEMA` statement turns the cache off for the rest of the
@@ -108,10 +111,11 @@ with an error that a rule above would retry:
     Delta table ID rather than path, and runs no user-defined code, the adapter
     runs **one** fresh full replacement with a new
     tag. It reads current source data and adds another Delta version and
-    change-feed events.
+    change-feed events. Like any resubmission, it waits for backpressure and
+    does not start after an open pre-write retry window has ended.
   - A newer commit, unreadable history, a stale catalog after the fresh
-    replacement, or a query that cannot safely run again fails the model
-    without resubmitting the statement.
+    replacement or when the window ended before it, or a query that cannot
+    safely run again fails the model without resubmitting the statement.
 
 The adapter does not lock the table. Another writer or maintenance job that
 commits to the target during the run makes verification fail rather than

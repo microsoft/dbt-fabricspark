@@ -9,7 +9,8 @@
   metadata waits, and idempotent `CREATE DATABASE|SCHEMA|NAMESPACE IF NOT EXISTS` statements.
   These retries allow `analysis_retry_max_attempts` total attempts (default 8) within
   `analysis_retry_window_seconds` of the first failure (default 3600). They use jittered backoff
-  between the `job_retry_*_wait_seconds` limits. Set `analysis_retry: false` to opt out. See
+  between the `job_retry_*_wait_seconds` limits. Failures that only `retry_all` would retry keep
+  its budget. Set `analysis_retry: false` to opt out. See
   [retries](docs/RETRIES.md).
 - `CREATE ... IF NOT EXISTS` runs once per namespace per dbt invocation, ignoring dbt query
   comments; concurrent callers share the outcome. Set `namespace_cache: false` to opt out.

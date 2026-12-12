@@ -588,14 +588,20 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                         "Cannot prepare a Delta replacement receipt with bindings"
                     )
                 sql, receipt = DeltaReceipt.prepare(cursor.handle._spark_session, sql)
+
+            def submit(statement: str, statement_bindings: Optional[Any]) -> bool:
+                with backpressure.permit() if backpressure else nullcontext():
+                    if deadline is not None and time.monotonic() > deadline:
+                        return False
+                    cursor.execute(statement, statement_bindings)
+                    if backpressure:
+                        backpressure.succeeded()
+                return True
+
             while True:
                 try:
-                    with backpressure.permit() if backpressure else nullcontext():
-                        if deadline is not None and time.monotonic() > deadline:
-                            break
-                        cursor.execute(sql, bindings)
-                        if backpressure:
-                            backpressure.succeeded()
+                    if not submit(sql, bindings):
+                        break
                     return
                 except Exception as e:
                     last_error = e
@@ -639,8 +645,8 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     else:
                         raise
 
-                    pre_write = is_namespace_ensure(sql) or (
-                        is_session and initial_catalog_lookup(e)
+                    pre_write = not is_retry_all_fallback and (
+                        is_namespace_ensure(sql) or (is_session and initial_catalog_lookup(e))
                     )
                     if pre_write and backpressure:
                         backpressure.signal()
@@ -654,7 +660,13 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     if (
                         receipt_requested
                         and not pre_write
-                        and cursor.recover_delta_replace(receipt, e, attempt_limit, backoff)
+                        and cursor.recover_delta_replace(
+                            receipt,
+                            e,
+                            attempt_limit,
+                            backoff,
+                            lambda statement: submit(statement, None),
+                        )
                     ):
                         return
                     if attempt >= attempt_limit:
@@ -702,7 +714,9 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     MessageRetryPolicy.disabled(),
                 )
                 with namespaces.ensure(sql) if namespaces else nullcontext(False) as known:
-                    if not known:
+                    if known:
+                        cursor = _EmptyResult()
+                    else:
                         _execute_query_with_retry(
                             cursor=cursor,
                             sql=sql,
@@ -732,6 +746,21 @@ class FabricSparkConnectionManager(SQLConnectionManager):
 
 def _generic_backoff(attempt: int) -> float:
     return min(5 * (2 ** (attempt - 1)), 60)
+
+
+class _EmptyResult:
+    """Result of a namespace statement that was skipped because it already succeeded."""
+
+    description = None
+
+    def fetchall(self) -> list:
+        return []
+
+    def fetchmany(self, size: Optional[int] = None) -> list:
+        return []
+
+    def fetchone(self) -> None:
+        return None
 
 
 def _is_retryable_error(exc: Exception) -> str:

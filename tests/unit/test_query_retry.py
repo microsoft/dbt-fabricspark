@@ -1,5 +1,5 @@
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
@@ -647,6 +647,50 @@ def test_only_completed_statements_count_as_backpressure_progress(session):
     assert limiter.limit == 2
 
 
+@pytest.mark.parametrize("probe_seconds, replaced", [(0, True), (200, False)])
+def test_fresh_replacement_is_admitted_and_never_starts_after_the_window(
+    session, probe_seconds, replaced
+):
+    session.manager._job_retry_policy = replace(PRE_WRITE, pre_write_window_seconds=100)
+    now = [0.0]
+    admissions = []
+
+    class Admission:
+        @contextmanager
+        def permit(self):
+            admissions.append("in")
+            try:
+                yield
+            finally:
+                admissions.append("out")
+
+        def signal(self):
+            pass
+
+        def succeeded(self):
+            admissions.append("ok")
+
+    def stale(token):
+        now[0] += probe_seconds
+        raise StaleCatalog("catalog is stale")
+
+    session.manager._backpressure = Admission()
+    session.verify.side_effect = stale
+    future = _spark_failure(FUTURE_WAIT + DRIVER_ANALYSIS, FUTURE_TIMEOUT)
+    session.spark.sql.side_effect = [future, _spark_failure(POST_COMMIT), mock.Mock()]
+    with (
+        mock.patch("dbt.adapters.fabricspark.message_retry.random.uniform", lambda _, cap: cap),
+        mock.patch("dbt.adapters.fabricspark.connections.time.monotonic", lambda: now[0]),
+        mock.patch("dbt.adapters.fabricspark.connections.time.sleep"),
+        nullcontext() if replaced else pytest.raises(DbtRuntimeError, match="window ended"),
+    ):
+        session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
+
+    sql = [call.args[0] for call in session.spark.sql.call_args_list]
+    assert sql == [TAGGED] * 2 + [TAGGED.replace("first", "second")] * replaced
+    assert admissions == ["in", "out"] * 2 + (["in", "ok", "out"] if replaced else ["in", "out"])
+
+
 def test_later_unproven_failure_keeps_receipt_checks_and_the_shared_count(session):
     session.manager._job_retry_policy = PRE_WRITE
     session.verify.return_value = None
@@ -719,7 +763,9 @@ def test_only_a_complete_namespace_statement_has_a_namespace_identity(sql, key):
             ("select * from `insights_raw`.`dbo`.`t`", "[SCHEMA_NOT_FOUND] `dbo` cannot be found"),
         ],
         [(ENSURE, None), (_dbt("drop database if exists insights_raw.dbo cascade"), None)],
+        [(ENSURE, None), (_dbt("-- reset\ndrop database if exists insights_raw.dbo"), None)],
         [(ENSURE, None), (_dbt("use insights_raw"), None)],
+        [(ENSURE, None), (_dbt("-- switch\nuse insights_raw"), None)],
         [(ENSURE, "syntax error")],
     ],
 )
@@ -740,6 +786,62 @@ def test_namespace_cache_never_hides_a_missing_namespace(steps):
     manager.add_query(ENSURE, auto_begin=False)
 
     cursor.execute.assert_called_once()
+
+
+def test_invalidation_makes_waiting_and_later_callers_ensure_again():
+    cache = NamespaceCache()
+    results = {}
+
+    def ensure(caller):
+        with cache.ensure(ENSURE) as known:
+            results[caller] = known
+
+    stale = cache.ensure(ENSURE)
+    assert stale.__enter__() is False
+    flight = cache._flights[("insights_raw", "dbo")]
+    joined, wait = threading.Event(), flight.done.wait
+    flight.done.wait = lambda: joined.set() or wait()
+    waiting = threading.Thread(target=ensure, args=("waiting",), daemon=True)
+    waiting.start()
+    assert joined.wait(5)
+    cache.observe(_dbt("drop database if exists insights_raw.dbo cascade"), None)
+    later = threading.Thread(target=ensure, args=("later",), daemon=True)
+    later.start()
+    later.join(5)
+    stale.__exit__(None, None, None)
+    waiting.join(5)
+
+    assert results == {"waiting": False, "later": False}
+
+
+def test_skipped_namespace_statement_returns_no_rows():
+    cursor = mock.Mock()
+    manager = _manager(cursor, policy=MessageRetryPolicy.disabled())
+    manager._namespace_cache = NamespaceCache()
+    manager.add_query(ENSURE, auto_begin=False)
+    cursor.description = [("id", "int", None, None, None, None, True)]
+    cursor.fetchall.return_value = [(1,)]
+
+    _, result = manager.add_query(ENSURE, auto_begin=False)
+
+    cursor.execute.assert_called_once()
+    assert len(manager.get_result_from_cursor(result, None).rows) == 0
+
+
+def test_retry_all_fallback_keeps_the_generic_budget_for_namespace_statements():
+    cursor = mock.Mock()
+    cursor.execute.side_effect = RuntimeError("insufficient privileges")
+    manager = _manager(cursor, policy=PRE_WRITE, retry_all=True)
+    manager._backpressure = CatalogBackpressure(64, 16, 120)
+
+    with (
+        mock.patch("dbt.adapters.fabricspark.connections.time.sleep"),
+        pytest.raises(DbtRuntimeError, match="insufficient privileges"),
+    ):
+        manager.add_query(ENSURE, auto_begin=False)
+
+    assert cursor.execute.call_count == 2
+    assert manager._backpressure.limit == 64
 
 
 def test_backpressure_restores_only_after_successful_progress():

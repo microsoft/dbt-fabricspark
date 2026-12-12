@@ -713,7 +713,8 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     "_job_retry_policy",
                     MessageRetryPolicy.disabled(),
                 )
-                with namespaces.ensure(sql) if namespaces else nullcontext(False) as known:
+                cached = namespaces is not None and not bindings
+                with namespaces.ensure(sql) if cached else nullcontext(False) as known:
                     if known:
                         cursor = _EmptyResult()
                     else:

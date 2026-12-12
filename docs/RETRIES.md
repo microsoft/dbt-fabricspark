@@ -55,8 +55,9 @@ disables this path.
 Two further controls reduce catalog load; both are on by default:
 
 - `namespace_cache` runs `CREATE ... IF NOT EXISTS` once per namespace per dbt
-  invocation. A statement qualifies only if, apart from dbt query comments, it
-  is exactly one such statement with plain or backtick-quoted name parts.
+  invocation. A statement qualifies only if it has no bindings and, apart from
+  dbt query comments, it is exactly one such statement with plain or
+  backtick-quoted name parts.
   Namespaces are compared by those exact name parts. Concurrent callers wait
   for the running statement and share its outcome unless the cache is cleared
   meanwhile. Failures are not remembered.

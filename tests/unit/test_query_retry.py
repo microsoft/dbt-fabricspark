@@ -828,6 +828,18 @@ def test_skipped_namespace_statement_returns_no_rows():
     assert len(manager.get_result_from_cursor(result, None).rows) == 0
 
 
+def test_bound_namespace_statement_is_never_cached():
+    cursor = mock.Mock()
+    manager = _manager(cursor, policy=MessageRetryPolicy.disabled())
+    manager._namespace_cache = NamespaceCache()
+    sql = "create schema if not exists `tenant_%d`"
+
+    manager.add_query(sql, auto_begin=False, bindings=[1])
+    manager.add_query(sql, auto_begin=False, bindings=[2])
+
+    assert [call.args for call in cursor.execute.call_args_list] == [(sql, [1]), (sql, [2])]
+
+
 def test_retry_all_fallback_keeps_the_generic_budget_for_namespace_statements():
     cursor = mock.Mock()
     cursor.execute.side_effect = RuntimeError("insufficient privileges")

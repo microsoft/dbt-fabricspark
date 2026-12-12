@@ -13,7 +13,8 @@
   its budget. Set `analysis_retry: false` to opt out. See
   [retries](docs/RETRIES.md).
 - `CREATE ... IF NOT EXISTS` runs once per namespace per dbt invocation, ignoring dbt query
-  comments; concurrent callers share the outcome. Set `namespace_cache: false` to opt out.
+  comments; concurrent callers share the outcome. Statements with bindings always run. Set
+  `namespace_cache: false` to opt out.
 - After a catalog-pressure failure, the adapter halves the number of concurrently submitted
   statements, down to `catalog_backpressure_min_concurrency` (default 16). It doubles the limit
   again only after `catalog_backpressure_restore_seconds` (default 120) without another failure

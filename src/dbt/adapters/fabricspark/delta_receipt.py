@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Optional
 
 from dbt.adapters.events.logging import AdapterLogger
@@ -14,6 +14,12 @@ if TYPE_CHECKING:
 logger = AdapterLogger("Microsoft Fabric-Spark")
 RECEIPT_OPTION = "OPTIONS ('userMetadata' '__dbt_fabricspark_delta_receipt__')"
 _RTAS = "CREATE OR REPLACE TABLE AS SELECT"
+_CLUSTER_TRANSFORM = "org.apache.spark.sql.delta.skipping.clustering.temp.ClusterByTransform"
+_FABRIC_CATALOG = {
+    "xCatalogMetadataVersion": "202405",
+    "xCatalogTableType": "MANAGED",
+    "xStorageProvider": "delta",
+}
 _SAFE_PACKAGES = (
     "org.apache.spark.sql.catalyst.expressions.",
     "org.apache.spark.sql.catalyst.plans.logical.",
@@ -45,19 +51,47 @@ def _seq(values) -> list:
     return [values.apply(i) for i in range(values.size())]
 
 
+def _fabric_catalog_fields(bound, fresh, expected: dict) -> dict:
+    # Fabric's catalog record carries its own revision, separate from Delta properties.
+    keys = (*_FABRIC_CATALOG, "eTag", "lastModifiedTime")
+    if not any(k not in expected and (bound.contains(k) or fresh.contains(k)) for k in keys):
+        return {}
+    if any(
+        k in expected
+        or not bound.contains(k)
+        or not fresh.contains(k)
+        or bound.apply(k) != fresh.apply(k)
+        for k in keys
+    ):
+        raise UnverifiedDeltaWrite("Fabric catalog revision changed or could not be verified")
+    service = {k: fresh.apply(k) for k in keys}
+    if (
+        any(service[k] != v for k, v in _FABRIC_CATALOG.items())
+        or not re.fullmatch(r"0x[0-9a-fA-F]+", service["eTag"])
+        or not re.fullmatch(
+            r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", service["lastModifiedTime"]
+        )
+    ):
+        raise UnverifiedDeltaWrite("Unrecognized Fabric catalog revision metadata")
+    return service
+
+
 @dataclass(frozen=True)
 class DeltaReceipt:
     sql: str
     target: str
     partitions: list[str]
     token: Optional[str]
+    clustering: list[str] = field(default_factory=list)
 
     @classmethod
     def prepare(cls, spark: SparkSession, sql: str) -> tuple[str, Optional[DeltaReceipt]]:
         try:
             receipt = cls._parse(spark, sql) if sql.count(RECEIPT_OPTION) == 1 else None
         except Exception as err:
-            logger.warning(f"Delta replacement is not tagged, so retries can replay it: {err}")
+            logger.warning(
+                f"Delta replacement is not tagged; ambiguous writes will not retry: {err}"
+            )
             receipt = None
         return (receipt.sql, receipt) if receipt else (sql.replace(RECEIPT_OPTION, ""), None)
 
@@ -87,13 +121,25 @@ class DeltaReceipt:
         parts = plan.name().nameParts()
         names = [parts.apply(i) for i in range(parts.size())]
         partitions = []
+        clustering = []
         transforms = plan.partitioning()
-        for i in range(transforms.size()):
-            transform = transforms.apply(i)
-            fields = transform.references()[0].fieldNames()
-            if transform.name() != "identity" or len(fields) != 1:
+        for transform in _seq(transforms):
+            if transform.getClass().getName() == _CLUSTER_TRANSFORM:
+                columns = _seq(transform.columnNames())
+                if transforms.size() != 1 or not columns:
+                    return None
+                for column in columns:
+                    fields = column.fieldNames()
+                    if len(fields) != 1:
+                        return None
+                    clustering.append(fields[0])
+            elif transform.name() == "identity":
+                references = transform.references()
+                if len(references) != 1 or len(fields := references[0].fieldNames()) != 1:
+                    return None
+                partitions.append(fields[0])
+            else:
                 return None
-            partitions.append(fields[0])
         # A session-level userMetadata is kept, so the commit cannot carry a receipt.
         metadata = spark.conf.get("spark.databricks.delta.commitInfo.userMetadata", None)
         token = None if metadata else _token()
@@ -102,6 +148,7 @@ class DeltaReceipt:
             ".".join(_quoted(name) for name in names),
             partitions,
             token,
+            clustering,
         )
 
     def renew(self) -> DeltaReceipt:
@@ -154,7 +201,7 @@ class DeltaReceipt:
             raise UnverifiedDeltaWrite(
                 "Resolved table ID or location does not match the Delta table"
             )
-        stale = self._mismatch(spark, head, detail, binding.identifier())
+        stale = self._mismatch(spark, head, detail, binding)
         physical = "delta." + _quoted(detail.location)
         if (
             head.operation != _RTAS
@@ -214,7 +261,7 @@ class DeltaReceipt:
             raise UnverifiedDeltaWrite("No resolved catalog identifier")
         return catalog_table.get(), table_id
 
-    def _mismatch(self, spark: SparkSession, head, detail, identifier) -> Optional[str]:
+    def _mismatch(self, spark: SparkSession, head, detail, binding) -> Optional[str]:
         params = head.operationParameters
         recorded = json.loads(params["properties"])
         physical = dict(detail.properties)
@@ -229,6 +276,8 @@ class DeltaReceipt:
             or params.get("isManaged") != "true"
             or detail.partitionColumns != self.partitions
             or json.loads(params["partitionBy"]) != self.partitions
+            or json.loads(params.get("clusterBy", "[]")) != self.clustering
+            or detail.asDict().get("clusteringColumns", []) != self.clustering
             or recorded != physical
             or any(feature.startswith("icebergCompat") for feature in detail.tableFeatures)
             or any(key.startswith("delta.universalFormat.") for key in detail.properties)
@@ -237,7 +286,9 @@ class DeltaReceipt:
                 "Delta metadata does not match a supported managed replacement"
             )
 
-        raw = spark._jsparkSession.sessionState().catalog().getTableRawMetadata(identifier)
+        raw = (
+            spark._jsparkSession.sessionState().catalog().getTableRawMetadata(binding.identifier())
+        )
         if raw.location().toString() != detail.location:
             raise UnverifiedDeltaWrite("Catalog binding changed during receipt verification")
         schema = (
@@ -257,7 +308,18 @@ class DeltaReceipt:
             expected.update(
                 {f"delta.feature.{feature}": "supported" for feature in detail.tableFeatures}
             )
-        props = raw.properties()
+        bound, props = binding.properties(), raw.properties()
+        if self.clustering:
+            key = "clusteringColumns"
+            columns = [[column] for column in self.clustering]
+            if not all(
+                p.contains(key) and json.loads(p.apply(key)) == columns for p in (bound, props)
+            ):
+                raise UnverifiedDeltaWrite(
+                    "Catalog clustering does not match the Delta replacement"
+                )
+            expected.setdefault(key, props.apply(key))
+        expected.update(_fabric_catalog_fields(bound, props, expected))
         catalog_partitions = raw.partitionColumnNames()
         if (
             raw.provider().isEmpty()

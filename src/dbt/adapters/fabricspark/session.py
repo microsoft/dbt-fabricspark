@@ -410,6 +410,7 @@ class SessionConnectionWrapper(FabricSparkConnectionWrapper):
         error: Exception,
         limit: int,
         backoff: Callable[[int], float],
+        submit: Callable[[str], bool],
     ) -> bool:
         if receipt is None:
             raise _unknown_outcome(error, "The Delta replacement was not tagged") from error
@@ -425,13 +426,17 @@ class SessionConnectionWrapper(FabricSparkConnectionWrapper):
                 receipt, rebuilt = receipt.renew(), True
                 logger.warning(f"{stale} for {receipt.target}; running one fresh full replacement")
                 try:
-                    self.execute(receipt.sql)
-                    logger.info(f"Fresh full replacement of {receipt.target} succeeded")
-                    return True
+                    submitted = submit(receipt.sql)
                 except Exception as rebuild_error:
                     self.handle.require_not_cancelled()
                     error = rebuild_error
                     continue
+                if not submitted:
+                    raise _unknown_outcome(
+                        error, f"{stale}, and the retry window ended before a fresh replacement"
+                    ) from error
+                logger.info(f"Fresh full replacement of {receipt.target} succeeded")
+                return True
             except UnverifiedDeltaWrite as conflict:
                 raise _unknown_outcome(error, str(conflict)) from error
             if version is not None:

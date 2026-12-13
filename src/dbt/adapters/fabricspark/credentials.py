@@ -55,6 +55,26 @@ def _validate_stream_stop_timeout_seconds(value: Any) -> None:
         )
 
 
+def _validate_catalog_resilience(creds: Any) -> None:
+    for name in ("analysis_retry", "namespace_cache", "catalog_backpressure"):
+        if not isinstance(getattr(creds, name), bool):
+            raise DbtRuntimeError(f"{name} must be true or false in profiles.yml")
+    for name in ("analysis_retry_max_attempts", "catalog_backpressure_min_concurrency"):
+        value = getattr(creds, name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise DbtRuntimeError(f"{name} must be an integer >= 1; got {value!r}")
+    for name in ("analysis_retry_window_seconds", "catalog_backpressure_restore_seconds"):
+        value = getattr(creds, name)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+            or value > threading.TIMEOUT_MAX
+        ):
+            raise DbtRuntimeError(f"{name} must be a finite number > 0; got {value!r}")
+
+
 @dataclass
 class FabricSparkCredentials(Credentials):
     # schema: user-provided from profiles.yml. Defaults to lakehouse name.
@@ -88,6 +108,13 @@ class FabricSparkCredentials(Credentials):
     job_retry_max_attempts: int = 3
     job_retry_initial_wait_seconds: float = 30.0
     job_retry_max_wait_seconds: float = 300.0
+    analysis_retry: bool = True
+    analysis_retry_max_attempts: int = 8
+    analysis_retry_window_seconds: float = 3600.0
+    namespace_cache: bool = True
+    catalog_backpressure: bool = True
+    catalog_backpressure_min_concurrency: int = 16
+    catalog_backpressure_restore_seconds: float = 120.0
     shortcuts_json_str: Optional[str] = None
     shortcuts_json_file: Optional[str] = None
     # Auto-detected at connection time via Fabric REST API; not user-configurable.
@@ -346,6 +373,7 @@ class FabricSparkCredentials(Credentials):
                     raise DbtRuntimeError(
                         f"Invalid job_retry_on_messages regex {entry!r}: {exc}"
                     ) from exc
+        _validate_catalog_resilience(self)
 
     def apply_lakehouse_properties(self, lakehouse_properties: dict) -> None:
         """Apply lakehouse properties after fetching them from the Fabric REST API.
@@ -447,6 +475,13 @@ class FabricSparkCredentials(Credentials):
             "job_retry_max_attempts",
             "job_retry_initial_wait_seconds",
             "job_retry_max_wait_seconds",
+            "analysis_retry",
+            "analysis_retry_max_attempts",
+            "analysis_retry_window_seconds",
+            "namespace_cache",
+            "catalog_backpressure",
+            "catalog_backpressure_min_concurrency",
+            "catalog_backpressure_restore_seconds",
             "enable_experimental_unstable",
             "high_concurrency",
             "spark_config",

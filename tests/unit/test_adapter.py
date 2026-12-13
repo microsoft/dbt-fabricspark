@@ -3,6 +3,7 @@ from multiprocessing import get_context
 from unittest import mock
 
 from agate import Row
+from dbt_common.exceptions import DbtRuntimeError
 
 import dbt.flags as flags
 from dbt.adapters.contracts.relation import RelationType
@@ -27,6 +28,23 @@ class TestSparkAdapter(unittest.TestCase):
             },
             "config-version": 2,
         }
+
+    def test_column_lookup_respects_session_statement_retries(self):
+        config = self._get_target_session(self.project_cfg)
+        adapter = FabricSparkAdapter(config, self.mp_context)
+        relation = FabricSparkRelation.create(schema="test", identifier="target")
+        for enabled, attempts in [(True, 2), (False, 1)]:
+            config.credentials.session_statement_retries = enabled
+            with (
+                self.subTest(enabled=enabled),
+                mock.patch.object(
+                    adapter, "execute_macro", side_effect=DbtRuntimeError("temporary failure")
+                ) as describe,
+                mock.patch("time.sleep"),
+                self.assertRaisesRegex(DbtRuntimeError, "temporary failure"),
+            ):
+                adapter.get_columns_in_relation(relation)
+            self.assertEqual(describe.call_count, attempts)
 
     def _get_target_livy(self, project):
         return config_from_parts_or_dicts(

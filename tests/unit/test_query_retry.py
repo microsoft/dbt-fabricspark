@@ -1,4 +1,5 @@
 import threading
+from multiprocessing import get_context
 from types import SimpleNamespace
 from unittest import mock
 
@@ -16,6 +17,9 @@ from dbt.adapters.fabricspark.delta_receipt import (
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.session import SessionConnection, SessionConnectionWrapper
 from dbt.adapters.fabricspark.session_retry import initial_catalog_lookup
+from dbt.graph.thread_pool import DbtThreadPool
+
+from .utils import profile_from_dict
 
 CATALOG_SERVER_BUSY = """
 com.azure.storage.blob.models.BlobStorageException: Status code 503
@@ -54,6 +58,47 @@ def _manager(cursor, *, policy=None, connect_retries=1, retry_all=False):
     connection.handle.cursor.return_value = cursor
     manager.get_thread_connection = mock.Mock(return_value=connection)
     return manager
+
+
+@pytest.mark.parametrize(
+    ("settings", "attempts"),
+    [
+        ({}, 2),
+        ({"session_statement_retries": False}, 1),
+        ({"session_statement_retries": False, "job_retry_on_messages": ["temporary"]}, 1),
+    ],
+)
+def test_session_statement_retries_on_dbt_worker(settings, attempts):
+    output = {
+        "type": "fabricspark",
+        "method": "session",
+        "threads": 1,
+        "spark_config": {"name": "test"},
+        "connect_retries": 0,
+        **settings,
+    }
+    profile = profile_from_dict({"target": "test", "outputs": {"test": output}}, "test")
+    manager = FabricSparkConnectionManager(profile, get_context("spawn"))
+    cursor = mock.Mock()
+    cursor.execute.side_effect = [RuntimeError("temporary synthetic failure"), None]
+
+    def execute():
+        connection = manager.set_connection_name("worker")
+        connection.handle = mock.Mock()
+        connection.handle.cursor.return_value = cursor
+        manager.add_query("select 1", auto_begin=False)
+
+    with (
+        mock.patch("dbt.adapters.fabricspark.connections.time.sleep"),
+        manager.no_retry(),
+        DbtThreadPool(1) as pool,
+    ):
+        if attempts == 1:
+            with pytest.raises(DbtRuntimeError, match="temporary synthetic failure"):
+                pool.apply(execute)
+        else:
+            pool.apply(execute)
+    assert cursor.execute.call_args_list == [mock.call("select 1", None)] * attempts
 
 
 def test_retries_only_the_failed_query() -> None:

@@ -915,7 +915,7 @@ class FabricSparkAdapter(SQLAdapter):
                 found_msgs = (msg in errmsg for msg in TABLE_OR_VIEW_NOT_FOUND_MESSAGES)
                 if any(found_msgs):
                     break
-                if attempt == 0:
+                if attempt == 0 and self.config.credentials.session_statement_retries:
                     import time as _time
 
                     logger.debug(f"Retrying get_columns_in_relation for {relation}: {errmsg}")

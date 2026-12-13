@@ -332,6 +332,11 @@ def test_other_retryable_keywords_still_work() -> None:
         assert _is_retryable_error(exc) != "", f"Expected '{keyword}' to be retryable"
 
 
+def test_livy_rejects_session_only_statement_retry_opt_out():
+    with pytest.raises(DbtRuntimeError, match="requires method: session"):
+        FabricSparkCredentials(session_statement_retries=False, **_base_fabric_kwargs())
+
+
 class TestJobRetryFields:
     def test_defaults(self) -> None:
         credentials = FabricSparkCredentials(**_base_fabric_kwargs())

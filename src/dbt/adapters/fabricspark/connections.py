@@ -577,7 +577,9 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     cursor.execute(sql, bindings)
                     return
                 except Exception as e:
-                    if self.retries_disabled():
+                    if self.retries_disabled() or not getattr(
+                        connection.credentials, "session_statement_retries", True
+                    ):
                         raise
 
                     message = str(e).lower()

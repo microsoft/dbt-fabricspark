@@ -20,6 +20,21 @@ exponential backoff; non-matching failures return immediately without retrying.
 Use narrow patterns because replaying a non-idempotent SQL statement or API
 operation can produce duplicate effects.
 
+## Disabling statement replay in session mode
+
+To surface a failed SQL execution without resubmitting it, set this on the
+active output in `profiles.yml`:
+
+```yaml
+method: session
+session_statement_retries: false
+```
+
+This applies to every dbt worker, including column lookups and tagged Delta
+replacements. The default is `true`. Connection retries and polling an already
+submitted operation are unchanged. `enable_job_retry: false` alone disables
+only configured message-pattern retries, not built-in transient-error retries.
+
 ## Delta table replacements in session mode
 
 With `method: session`, a `table` model with `file_format: delta` and no custom

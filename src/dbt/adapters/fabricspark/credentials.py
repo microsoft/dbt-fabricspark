@@ -158,6 +158,7 @@ class FabricSparkCredentials(Credentials):
     # ``DBT_FABRICSPARK_SKIP_OPTIMIZE`` environment variable disables it outright.
     auto_optimize: bool = True
     enable_experimental_unstable: bool = False
+    session_statement_retries: bool = True
 
     def __repr__(self) -> str:
         """Mask sensitive fields in repr to prevent credential leakage in logs/tracebacks."""
@@ -223,6 +224,8 @@ class FabricSparkCredentials(Credentials):
         _validate_stream_stop_timeout_seconds(self.stream_stop_timeout_seconds)
         if self.method is None:
             raise DbtRuntimeError("Must specify `method` in profile")
+        if not self.session_statement_retries and not self.is_session_method:
+            raise DbtRuntimeError("session_statement_retries: false requires method: session")
 
         # Fabric-specific validations
         if not self.is_local_mode:
@@ -442,6 +445,7 @@ class FabricSparkCredentials(Credentials):
             "workspace_name",
             "quote_identifiers",
             "auto_optimize",
+            "session_statement_retries",
             "enable_job_retry",
             "job_retry_on_messages",
             "job_retry_max_attempts",

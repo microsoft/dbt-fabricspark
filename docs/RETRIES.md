@@ -31,7 +31,8 @@ that resubmitting the statement cannot repeat a write:
 - The statement is `CREATE DATABASE|SCHEMA|NAMESPACE IF NOT EXISTS`, which is
   idempotent.
 
-A failure that only `retry_all` would retry does not qualify.
+A failure that only `retry_all` would retry does not get this budget, but it is
+still retried without Delta history checks.
 
 ```yaml
 analysis_retry: true

@@ -645,12 +645,13 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     else:
                         raise
 
-                    pre_write = not is_retry_all_fallback and (
-                        is_namespace_ensure(sql) or (is_session and initial_catalog_lookup(e))
+                    pre_write = is_namespace_ensure(sql) or (
+                        is_session and initial_catalog_lookup(e)
                     )
-                    if pre_write and backpressure:
+                    pre_write_budget = pre_write and not is_retry_all_fallback
+                    if pre_write_budget and backpressure:
                         backpressure.signal()
-                    if pre_write and retry_policy.pre_write_enabled:
+                    if pre_write_budget and retry_policy.pre_write_enabled:
                         attempt_limit = retry_policy.pre_write_max_attempts
                         backoff = retry_policy.jittered_delay_for_attempt
                         retry_reason = f"pre-write {retry_reason}"

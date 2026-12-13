@@ -856,6 +856,19 @@ def test_retry_all_fallback_keeps_the_generic_budget_for_namespace_statements():
     assert manager._backpressure.limit == 64
 
 
+def test_retry_all_fallback_keeps_the_prewrite_receipt_bypass(session):
+    session.manager.get_thread_connection().credentials.retry_all = True
+    session.manager._job_retry_policy = PRE_WRITE
+    session.manager._backpressure = CatalogBackpressure(64, 16, 120)
+    session.verify.side_effect = UnverifiedDeltaWrite("userMetadata replaces the receipt")
+
+    _run(session, [_spark_failure(ARTIFACT_READ + DRIVER_ANALYSIS, "lookup refused"), mock.Mock()])
+
+    assert session.sql == [TAGGED] * 2
+    session.verify.assert_not_called()
+    assert session.manager._backpressure.limit == 64
+
+
 def test_backpressure_restores_only_after_successful_progress():
     now = [0.0]
     limiter = CatalogBackpressure(64, 16, 120, clock=lambda: now[0])

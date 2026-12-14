@@ -4,6 +4,9 @@
 
 ### Bug Fixes
 
+- Retryable ABFS Delta-log listing and status failures proven to occur during
+  initial driver-side analysis use the existing analysis retry budget and catalog
+  backpressure. Command execution, nested SQL and write/commit paths remain excluded.
 - A catalog failure proven to precede any write is retried directly, without Delta history
   checks. This covers OneLake catalog reads during analysis, including `Future timed out`
   metadata waits, and idempotent `CREATE DATABASE|SCHEMA|NAMESPACE IF NOT EXISTS` statements.

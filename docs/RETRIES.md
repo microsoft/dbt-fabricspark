@@ -34,6 +34,10 @@ session_statement_retries: false
 This applies to every dbt worker, including column lookups, pre-write catalog
 failures, and tagged Delta replacements. The default is `true`. Connection
 retries and polling an already submitted operation are unchanged.
+This also skips Delta history verification for tagged replacements. A replacement
+may report an error even if it committed; check the target table's Delta history
+before retrying manually.
+
 `enable_job_retry: false` alone does not disable built-in transient-error retries.
 
 ## Catalog failures before a write

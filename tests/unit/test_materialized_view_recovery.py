@@ -96,6 +96,7 @@ def _materialize(
         key, default
     )
     statements = []
+    results = {}
 
     def statement(name, fetch_result=False, caller=None):
         sql = " ".join(caller().split())
@@ -107,6 +108,8 @@ def _materialize(
             assert FabricSparkAdapter.ConnectionManager.retries_disabled()
             if guard_error is not None:
                 raise guard_error
+            if fetch_result:
+                results[name] = SimpleNamespace(table=guard_table)
         return ""
 
     def compiler_error(message):
@@ -134,7 +137,7 @@ def _materialize(
         "pre_hooks": [],
         "post_hooks": [],
         "statement": statement,
-        "load_result": lambda name: SimpleNamespace(table=guard_table),
+        "load_result": results.get,
         "exceptions": SimpleNamespace(raise_compiler_error=compiler_error),
         "return": lambda value: "",
     }

@@ -353,6 +353,45 @@ def test_session_statement_succeeds_when_span_export_and_logging_fail(capfd):
     assert "logging also failed" in capfd.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("phase", "expected"),
+    [
+        ("sql", ("adapter.sql", "adapter.session_dispatch")),
+        ("collect", ("adapter.collect", "adapter.session_fetch_dispatch")),
+    ],
+)
+def test_spark_error_after_fail_fast_cancels_both_spans(phase, expected):
+    spark_session = MagicMock()
+    connection = _make_session_connection(spark_session)
+    cursor = connection.cursor()
+    spark_error = FakeAnalysisException("spark job interrupted")
+
+    def interrupt(*args):
+        connection.mark_fail_fast_cancelled()
+        raise spark_error
+
+    if phase == "sql":
+        spark_session.sql.side_effect = interrupt
+
+        def execute():
+            cursor.execute("select 1")
+    else:
+        spark_session.sql.return_value.collect.side_effect = interrupt
+        cursor.execute("select 1")
+        execute = cursor.fetchall
+
+    spans = []
+    with (
+        capture_adapter_spans(spans.append, {}),
+        pytest.raises(DbtRuntimeError, match="another dbt node failed") as raised,
+    ):
+        execute()
+    assert raised.value.__context__ is spark_error
+    assert [(span["operation"], span["status"]) for span in spans] == [
+        (operation, "cancelled") for operation in expected
+    ]
+
+
 def test_session_cursor_rechecks_cancellation_immediately_before_sql() -> None:
     spark_context = MagicMock()
     spark_session = MagicMock()

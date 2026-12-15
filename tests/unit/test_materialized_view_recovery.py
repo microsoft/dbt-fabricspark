@@ -35,8 +35,8 @@ def _materialize(
     relation = MagicMock()
     relation.__str__.return_value = rendered_relation
     relation.render.return_value = rendered_relation
-    relation.without_identifier.return_value.render.return_value = rendered_relation.rsplit(
-        ".", 1
+    relation.without_identifier.return_value.render.return_value = rendered_relation.rpartition(
+        "."
     )[0]
     relation.incorporate.return_value = relation
     relation.schema = "dbo"
@@ -202,6 +202,22 @@ def test_guarded_refresh_falls_back_only_on_authoritative_absence(status, outcom
         assert "where action = 'CREATE MATERIALIZED VIEW'" in statements[1]
         assert statements[2] == f"REFRESH MATERIALIZED VIEW {target}"
         adapter.get_materialized_view_query_hash.assert_called_once()
+
+
+def test_guarded_refresh_skips_namespace_ddl_for_one_part_target():
+    namespace_statements = []
+    _, _, statements, run = _materialize(
+        guarded=True,
+        policy="fail",
+        rendered_relation="mv_daily",
+        namespace_statements=namespace_statements,
+        guard_row=["refreshed", QUERY_HASH, "`mv_daily`", "table", "refresh", "noop_fast_exit"],
+    )
+    run()
+    assert namespace_statements == []
+    assert statements == [
+        f"REFRESH MATERIALIZED VIEW mv_daily EXPECT QUERY HASH '{QUERY_HASH}' IF EXISTS"
+    ]
 
 
 def test_guarded_refresh_engine_and_malformed_proof_errors_never_replay():

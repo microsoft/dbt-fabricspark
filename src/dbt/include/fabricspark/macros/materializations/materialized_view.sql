@@ -69,7 +69,10 @@
   {% set existing_relation = none if use_guarded_refresh else load_cached_relation(target_relation) %}
   {% call adapter.measure_materialized_view_phase('adapter.namespace_ensure') %}
     {% if use_guarded_refresh and not target_relation.workspace %}
-      {% do ensure_database_exists(target_relation.without_identifier().render()) %}
+      {% set rendered_namespace = target_relation.without_identifier().render() %}
+      {% if rendered_namespace %}
+        {% do ensure_database_exists(rendered_namespace) %}
+      {% endif %}
     {% else %}
       {% do ensure_database_exists(target_relation.schema, database=target_relation.database, workspace=target_relation.workspace) %}
     {% endif %}

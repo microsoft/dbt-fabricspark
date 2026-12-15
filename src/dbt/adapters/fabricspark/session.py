@@ -228,7 +228,11 @@ class SessionCursor:
                 with adapter_span(
                     "adapter.sql", work_class="lifecycle", spark_job_group_id=self._job_group_id
                 ):
-                    self._df = self._spark_session.sql(sql)
+                    try:
+                        self._df = self._spark_session.sql(sql)
+                    except Exception:
+                        self._connection.require_not_cancelled()
+                        raise
         except self._analysis_error as exc:
             raise DbtRuntimeError(str(exc)) from exc
 
@@ -278,7 +282,11 @@ class SessionCursor:
                     work_class="lifecycle",
                     spark_job_group_id=self._job_group_id,
                 ):
-                    self._rows = self._df.collect()
+                    try:
+                        self._rows = self._df.collect()
+                    except Exception:
+                        self._connection.require_not_cancelled()
+                        raise
         return self._rows
 
     def fetchmany(self, size: Optional[int] = None) -> Optional[list[Row]]:

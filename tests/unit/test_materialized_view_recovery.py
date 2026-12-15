@@ -638,15 +638,13 @@ def test_eligibility_rejects_forged_or_unrecognized_proofs(row):
             ELIGIBILITY_TARGET,
         ),
         (
-            _eligibility_result(
-                [["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "id", None, "AUTO"]]
-            ),
+            _eligibility_result([["eligible", "A" * 32, ELIGIBILITY_TARGET, "id", None, "AUTO"]]),
             "A" * 32,
             ELIGIBILITY_TARGET,
         ),
         (
             _eligibility_result(
-                [["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "id", None, "AUTO"]]
+                [["eligible", QUERY_HASH, "analytics.dbo.mv_example", "id", None, "AUTO"]]
             ),
             QUERY_HASH,
             "analytics.dbo.mv_example",

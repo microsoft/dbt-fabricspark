@@ -358,8 +358,12 @@ class SessionConnection:
                 for event in events:
                     event.set()
 
+    @property
+    def is_cancelled(self) -> bool:
+        return self._fail_fast_cancelled.is_set()
+
     def require_not_cancelled(self) -> None:
-        if self._fail_fast_cancelled.is_set():
+        if self.is_cancelled:
             raise SessionCancelled("Spark session was cancelled because another dbt node failed")
 
     def wait_for_retry(self, delay: float) -> None:

@@ -8,6 +8,7 @@ from unittest import mock
 import pytest
 from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
 
+from dbt.adapters.contracts.connection import ConnectionState
 from dbt.adapters.fabricspark import FabricSparkAdapter
 from dbt.adapters.fabricspark.catalog_pressure import (
     CatalogBackpressure,
@@ -528,6 +529,28 @@ def _session_manager():
     conn.credentials.method = "session"
     conn.handle = SessionConnectionWrapper(handle)
     return manager, handle
+
+
+def test_invocation_cleanup_retires_only_cancelled_open_session_connections():
+    manager, handle = _session_manager()
+    cancelled = manager.get_thread_connection()
+    cancelled.state = ConnectionState.OPEN
+    active_manager, active_handle = _session_manager()
+    active = active_manager.get_thread_connection()
+    active.credentials = cancelled.credentials
+    active.state = ConnectionState.OPEN
+    lazy = mock.Mock(credentials=cancelled.credentials, state=ConnectionState.INIT)
+    manager.profile = SimpleNamespace(credentials=cancelled.credentials)
+    manager._hc_pool = None
+    manager._credentials_key = id(cancelled.credentials)
+    manager.thread_connections = {0: cancelled, 1: active, 2: lazy}
+    handle.mark_fail_fast_cancelled()
+
+    manager.cleanup_all()
+
+    assert cancelled.state == ConnectionState.CLOSED
+    assert active.state == ConnectionState.OPEN and not active_handle.is_cancelled
+    assert lazy.state == ConnectionState.INIT
 
 
 @pytest.fixture

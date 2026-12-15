@@ -427,6 +427,17 @@ class FabricSparkConnectionManager(SQLConnectionManager):
             for connection in self.thread_connections.values():
                 if connection.credentials is creds and connection.state == ConnectionState.OPEN:
                     self.close(connection)
+        elif creds.method == FabricSparkConnectionMethod.SESSION:
+            from dbt.adapters.fabricspark.session import SessionConnectionWrapper
+
+            for connection in self.thread_connections.values():
+                if connection.credentials is creds and connection.state == ConnectionState.OPEN:
+                    wrapper = connection.handle
+                    if (
+                        isinstance(wrapper, SessionConnectionWrapper)
+                        and wrapper.handle.is_cancelled
+                    ):
+                        self.close(connection)
 
         with self._manager_lock:
             managers = [

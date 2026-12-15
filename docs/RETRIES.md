@@ -16,7 +16,8 @@ job_retry_max_wait_seconds: 300
 
 Patterns are case-sensitive plain substrings unless prefixed with `re:`. Total
 attempts include the original execution. Matching failures use capped
-exponential backoff; non-matching failures return immediately without retrying.
+exponential backoff. A non-matching failure skips this policy but may still
+qualify for built-in transient-error retries or the configured `retry_all` fallback.
 Use narrow patterns because replaying a non-idempotent SQL statement or API
 operation can produce duplicate effects.
 

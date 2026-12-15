@@ -99,7 +99,6 @@ def test_session_statement_retries_on_dbt_worker(settings, attempts, sql):
         manager.add_query(sql, auto_begin=False)
 
     with (
-        mock.patch("dbt.adapters.fabricspark.connections.time.sleep"),
         manager.no_retry(),
         DbtThreadPool(1) as pool,
     ):
@@ -109,6 +108,7 @@ def test_session_statement_retries_on_dbt_worker(settings, attempts, sql):
         else:
             pool.apply(execute)
     assert cursor.execute.call_args_list == [mock.call(sql, None)] * attempts
+    assert cursor.handle.wait_for_retry.call_count == attempts - 1
 
 
 def test_retries_only_the_failed_query() -> None:
@@ -486,12 +486,12 @@ def test_unprepared_marked_replacement_is_not_replayed(parse_failure):
     spark.sql.side_effect = [_spark_failure(POST_COMMIT), AssertionError("write was replayed")]
     with (
         mock.patch.object(DeltaReceipt, "_parse", return_value=None, side_effect=parse_failure),
-        mock.patch("dbt.adapters.fabricspark.connections.time.sleep") as sleep,
+        mock.patch.object(handle, "wait_for_retry") as wait,
         pytest.raises(DbtRuntimeError, match="not tagged.*not run again"),
     ):
         manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
     spark.sql.assert_called_once_with(CTAS.format(option=""))
-    sleep.assert_not_called()
+    wait.assert_not_called()
 
 
 def test_catalog_revision_is_not_a_wildcard_for_user_properties():

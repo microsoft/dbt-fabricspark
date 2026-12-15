@@ -99,7 +99,7 @@ def _materialize(
         "flags": SimpleNamespace(FULL_REFRESH=False),
         "should_full_refresh": lambda: False,
         "fabricspark_materialized_view_columns": lambda *args: [],
-        "compiled_code": "select id from source_events",
+        "compiled_code": "select id from source_events where action = 'CREATE MATERIALIZED VIEW'",
         "local_md5": lambda code: QUERY_HASH,
         "this": relation,
         "load_cached_relation": lambda target: relation if exists else None,
@@ -135,7 +135,8 @@ def test_probe_matches_exact_guarded_refresh_capability(advertised, supported):
         None,
         agate.Table([["spark.openivm.capabilities", advertised]], ["key", "value"]),
     )
-    assert FabricSparkAdapter._discover_guarded_refresh(adapter) is supported
+    capabilities = FabricSparkAdapter._discover_openivm_capabilities(adapter)
+    assert ("ensure_refresh_v2" in capabilities) is supported
     adapter.execute.assert_called_once_with(
         "SET spark.openivm.capabilities", auto_begin=False, fetch=True
     )
@@ -168,6 +169,7 @@ def test_guarded_refresh_falls_back_only_on_authoritative_absence(status, outcom
         adapter.get_materialized_view_query_hash.assert_not_called()
     else:
         assert statements[1].startswith("CREATE MATERIALIZED VIEW IF NOT EXISTS ")
+        assert "where action = 'CREATE MATERIALIZED VIEW'" in statements[1]
         assert statements[2].startswith("REFRESH MATERIALIZED VIEW ")
         adapter.get_materialized_view_query_hash.assert_called_once()
 
@@ -345,7 +347,8 @@ def test_eligibility_capability_requires_its_own_exact_token(advertised, support
         None,
         agate.Table([["spark.openivm.capabilities", advertised]], ["key", "value"]),
     )
-    assert FabricSparkAdapter._discover_guarded_refresh_eligibility(adapter) is supported
+    capabilities = FabricSparkAdapter._discover_openivm_capabilities(adapter)
+    assert ("ensure_refresh_eligibility_v1" in capabilities) is supported
     adapter.execute.assert_called_once_with(
         "SET spark.openivm.capabilities", auto_begin=False, fetch=True
     )
@@ -365,7 +368,7 @@ def test_eligibility_capability_probe_rejects_malformed_results(result):
     adapter = MagicMock(spec=FabricSparkAdapter)
     adapter.execute.return_value = (None, result)
     with pytest.raises(DbtRuntimeError, match="OpenIVM extension capabilit"):
-        FabricSparkAdapter._discover_guarded_refresh_eligibility(adapter)
+        FabricSparkAdapter._discover_openivm_capabilities(adapter)
 
 
 def test_eligibility_capability_is_only_available_to_session_connections():
@@ -376,11 +379,11 @@ def test_eligibility_capability_is_only_available_to_session_connections():
     adapter.execute.assert_not_called()
     wrapper = MagicMock(spec=SessionConnectionWrapper)
     wrapper.handle = MagicMock()
-    wrapper.handle.supports_openivm_guarded_refresh_eligibility.return_value = True
+    wrapper.handle.supports_openivm_capability.return_value = True
     adapter.connections.get_thread_connection.return_value.handle = wrapper
     assert FabricSparkAdapter.supports_guarded_materialized_view_eligibility(adapter)
-    wrapper.handle.supports_openivm_guarded_refresh_eligibility.assert_called_once_with(
-        adapter._discover_guarded_refresh_eligibility
+    wrapper.handle.supports_openivm_capability.assert_called_once_with(
+        "ensure_refresh_eligibility_v1", adapter._discover_openivm_capabilities
     )
 
 
@@ -400,7 +403,8 @@ def test_table_id_capability_requires_its_own_exact_token(advertised, supported)
         None,
         agate.Table([["spark.openivm.capabilities", advertised]], ["key", "value"]),
     )
-    assert FabricSparkAdapter._discover_guarded_refresh_table_id(adapter) is supported
+    capabilities = FabricSparkAdapter._discover_openivm_capabilities(adapter)
+    assert ("ensure_refresh_table_id_v1" in capabilities) is supported
     adapter.execute.assert_called_once_with(
         "SET spark.openivm.capabilities", auto_begin=False, fetch=True
     )
@@ -414,11 +418,11 @@ def test_table_id_capability_is_only_available_to_session_connections():
     adapter.execute.assert_not_called()
     wrapper = MagicMock(spec=SessionConnectionWrapper)
     wrapper.handle = MagicMock()
-    wrapper.handle.supports_openivm_guarded_refresh_table_id.return_value = True
+    wrapper.handle.supports_openivm_capability.return_value = True
     adapter.connections.get_thread_connection.return_value.handle = wrapper
     assert FabricSparkAdapter.supports_guarded_materialized_view_refresh_table_id(adapter)
-    wrapper.handle.supports_openivm_guarded_refresh_table_id.assert_called_once_with(
-        adapter._discover_guarded_refresh_table_id
+    wrapper.handle.supports_openivm_capability.assert_called_once_with(
+        "ensure_refresh_table_id_v1", adapter._discover_openivm_capabilities
     )
 
 

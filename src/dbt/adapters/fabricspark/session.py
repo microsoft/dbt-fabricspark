@@ -297,31 +297,32 @@ class SessionCursor:
         return row
 
 
+class _OpenIVMSessionCapabilities:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.tokens: frozenset[str] | None = None
+
+
 class SessionConnection:
-    _openivm_capabilities: WeakKeyDictionary = WeakKeyDictionary()
-    _openivm_eligibility_capabilities = WeakKeyDictionary()
-    _openivm_table_id_capabilities = WeakKeyDictionary()
+    _openivm_capabilities: WeakKeyDictionary[Any, _OpenIVMSessionCapabilities] = (
+        WeakKeyDictionary()
+    )
     _capability_lock = threading.Lock()
 
-    def supports_openivm_guarded_refresh(self, discover: Callable[[], bool]) -> bool:
-        return self._supports_openivm_capability(discover, self._openivm_capabilities)
-
-    def supports_openivm_guarded_refresh_eligibility(self, discover: Callable[[], bool]) -> bool:
-        return self._supports_openivm_capability(discover, self._openivm_eligibility_capabilities)
-
-    def supports_openivm_guarded_refresh_table_id(self, discover: Callable[[], bool]) -> bool:
-        return self._supports_openivm_capability(discover, self._openivm_table_id_capabilities)
-
-    def _supports_openivm_capability(
-        self, discover: Callable[[], bool], cache: WeakKeyDictionary
+    def supports_openivm_capability(
+        self, capability: str, discover: Callable[[], frozenset[str]]
     ) -> bool:
         self.require_not_cancelled()
+        session = self._spark_session
         with self._capability_lock:
+            cached = self._openivm_capabilities.get(session)
+            if cached is None:
+                cached = self._openivm_capabilities[session] = _OpenIVMSessionCapabilities()
+        with cached.lock:
             self.require_not_cancelled()
-            session = self._spark_session
-            if session not in cache:
-                cache[session] = discover()
-            return cache[session]
+            if cached.tokens is None:
+                cached.tokens = discover()
+            return capability in cached.tokens
 
     def __init__(self, *, spark_config: dict[str, Any]) -> None:
         self._fail_fast_cancelled = threading.Event()

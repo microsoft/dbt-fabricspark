@@ -36,41 +36,30 @@ def _make_session_connection(spark_session: Any) -> SessionConnection:
     return connection
 
 
-def test_guarded_refresh_capability_caches_are_independent_and_session_scoped():
-    spark = MagicMock()
-    connection = _make_session_connection(spark)
-    eligibility_lookup = MagicMock(return_value=True)
-    table_id_lookup = MagicMock(return_value=False)
+def test_openivm_probe_on_one_session_does_not_block_another():
+    from concurrent.futures import ThreadPoolExecutor
 
-    assert connection.supports_openivm_guarded_refresh_eligibility(eligibility_lookup)
-    assert not connection.supports_openivm_guarded_refresh_table_id(table_id_lookup)
-    assert _make_session_connection(spark).supports_openivm_guarded_refresh_eligibility(
-        eligibility_lookup
-    )
-    assert not _make_session_connection(spark).supports_openivm_guarded_refresh_table_id(
-        table_id_lookup
-    )
-    other_spark = MagicMock()
-    assert _make_session_connection(other_spark).supports_openivm_guarded_refresh_eligibility(
-        eligibility_lookup
-    )
-    assert not _make_session_connection(other_spark).supports_openivm_guarded_refresh_table_id(
-        table_id_lookup
-    )
-    assert eligibility_lookup.call_count == table_id_lookup.call_count == 2
+    slow = _make_session_connection(MagicMock())
+    fast = _make_session_connection(MagicMock())
+    started = threading.Event()
+    release = threading.Event()
 
+    def discover():
+        started.set()
+        assert release.wait(5)
+        return frozenset({"guarded"})
 
-def test_guarded_refresh_capability_probe_failure_is_not_cached_and_honors_cancellation():
-    connection = _make_session_connection(MagicMock())
-    lookup = MagicMock(side_effect=[FakeAnalysisException("probe failed"), False])
-    with pytest.raises(FakeAnalysisException, match="probe failed"):
-        connection.supports_openivm_guarded_refresh_eligibility(lookup)
-    assert not connection.supports_openivm_guarded_refresh_eligibility(lookup)
-    assert lookup.call_count == 2
-    connection.mark_fail_fast_cancelled()
-    with pytest.raises(DbtRuntimeError, match="cancelled"):
-        connection.supports_openivm_guarded_refresh_table_id(lookup)
-    assert lookup.call_count == 2
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(slow.supports_openivm_capability, "guarded", discover)
+        try:
+            assert started.wait(5)
+            independent = pool.submit(
+                fast.supports_openivm_capability, "guarded", lambda: frozenset({"guarded"})
+            )
+            assert independent.result(timeout=3)
+        finally:
+            release.set()
+        assert pending.result(timeout=5)
 
 
 def _make_session_cursor(spark_session: Any) -> SessionCursor:
@@ -157,17 +146,20 @@ def test_session_spans_link_sql_collect_and_failure_to_captured_model():
 
 def test_openivm_capability_is_reused_only_for_the_same_spark_session():
     spark = MagicMock()
-    lookup = MagicMock(side_effect=[FakeAnalysisException("probe failed"), True, False])
+    lookup = MagicMock(
+        side_effect=[FakeAnalysisException("probe failed"), frozenset({"guarded"}), frozenset()]
+    )
     connection = _make_session_connection(spark)
     with pytest.raises(FakeAnalysisException, match="probe failed"):
-        connection.supports_openivm_guarded_refresh(lookup)
-    assert connection.supports_openivm_guarded_refresh(lookup)
-    assert _make_session_connection(spark).supports_openivm_guarded_refresh(lookup)
-    assert not _make_session_connection(MagicMock()).supports_openivm_guarded_refresh(lookup)
+        connection.supports_openivm_capability("guarded", lookup)
+    assert connection.supports_openivm_capability("guarded", lookup)
+    assert _make_session_connection(spark).supports_openivm_capability("guarded", lookup)
+    assert not connection.supports_openivm_capability("table_id", lookup)
+    assert not _make_session_connection(MagicMock()).supports_openivm_capability("guarded", lookup)
     assert lookup.call_count == 3
     connection.mark_fail_fast_cancelled()
     with pytest.raises(DbtRuntimeError, match="cancelled"):
-        connection.supports_openivm_guarded_refresh(lookup)
+        connection.supports_openivm_capability("guarded", lookup)
 
 
 def test_credentials_session_mode() -> None:

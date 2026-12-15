@@ -337,6 +337,15 @@ def test_livy_rejects_session_only_statement_retry_opt_out():
         FabricSparkCredentials(session_statement_retries=False, **_base_fabric_kwargs())
 
 
+@pytest.mark.parametrize("value", ["false", 0])
+def test_session_statement_retries_rejects_non_boolean_values(value):
+    kwargs = {**_base_fabric_kwargs(), "session_statement_retries": value}
+    with pytest.raises(DbtRuntimeError, match="session_statement_retries must be true or false"):
+        FabricSparkCredentials(**kwargs)
+    with pytest.raises(DbtRuntimeError, match="session_statement_retries must be true or false"):
+        FabricSparkCredentials.from_dict(kwargs)
+
+
 class TestJobRetryFields:
     def test_defaults(self) -> None:
         credentials = FabricSparkCredentials(**_base_fabric_kwargs())

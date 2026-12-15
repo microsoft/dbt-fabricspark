@@ -280,6 +280,33 @@ FUTURE_WAIT = [
     "org.apache.spark.sql.catalyst.catalog.SessionCatalog.requireDbExists",
     "org.apache.spark.sql.execution.datasources.v2.V2SessionCatalog.loadTable",
 ]
+ABFS_CLIENT = "org.apache.hadoop.fs.azurebfs.services.AbfsDfsClient."
+DELTA_LOG_READ = [
+    "org.apache.hadoop.fs.azurebfs.services.AbfsRestOperation.completeExecute",
+    ABFS_CLIENT + "listPath",
+    "io.delta.storage.AzureLogStoreWildfire.listFrom",
+    "org.apache.spark.sql.delta.storage.LogStoreAdaptor.listFrom",
+    "org.apache.spark.sql.delta.SnapshotManagement.listFrom",
+    "org.apache.spark.sql.delta.catalog.DeltaTableV2.initialSnapshot",
+]
+ABFS_FAILURES = [
+    (
+        "listPath",
+        'Operation failed: "The operation has timed out.", 500, GET, '
+        "https://example.invalid/?directory=Tables/example/_delta_log&timeout=90s, "
+        "OperationTimedOut",
+    ),
+    (
+        "getPathStatus",
+        'Operation failed: "Service Unavailable", 503, HEAD, '
+        "https://example.invalid/Tables/example/_delta_log?action=getStatus&timeout=90s",
+    ),
+    (
+        "getPathStatus",
+        "Status code: -1 error code: null error message: "
+        "java.net.SocketTimeoutException: Read timed out",
+    ),
+]
 
 
 def _spark_failure(frames, message="catalog request timed out"):
@@ -319,6 +346,48 @@ def _spark_failure(frames, message="catalog request timed out"):
 )
 def test_initial_catalog_lookup_requires_the_driver_analysis_stack(frames, expected):
     assert initial_catalog_lookup(_spark_failure(frames)) is expected
+
+
+@pytest.mark.parametrize("method, message", ABFS_FAILURES)
+@pytest.mark.parametrize("analysis", [DRIVER_ANALYSIS, SPARK_35_ANALYSIS])
+def test_abfs_delta_log_read_requires_initial_driver_analysis(method, message, analysis):
+    frames = [DELTA_LOG_READ[0], ABFS_CLIENT + method] + DELTA_LOG_READ[2:] + analysis
+    assert initial_catalog_lookup(_spark_failure(frames, message))
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        DELTA_LOG_READ,
+        DELTA_LOG_READ[1:] + DRIVER_ANALYSIS,
+        DELTA_LOG_READ[:1] + [ABFS_CLIENT + "read"] + DELTA_LOG_READ[2:] + DRIVER_ANALYSIS,
+        DELTA_LOG_READ[:1] + [ABFS_CLIENT + "createPath"] + DELTA_LOG_READ[2:] + DRIVER_ANALYSIS,
+        DELTA_LOG_READ[:2] + DELTA_LOG_READ[3:] + DRIVER_ANALYSIS,
+        DELTA_LOG_READ[:4] + DELTA_LOG_READ[5:] + DRIVER_ANALYSIS,
+        DELTA_LOG_READ[:-1] + DRIVER_ANALYSIS,
+        list(reversed(DELTA_LOG_READ)) + DRIVER_ANALYSIS,
+        DELTA_LOG_READ + POST_COMMIT,
+        DELTA_LOG_READ + DRIVER_ANALYSIS[:-1] + ["example.NestedCommand.run"] + DRIVER_ANALYSIS,
+        DELTA_LOG_READ
+        + ["org.apache.spark.sql.execution.QueryExecution.commandExecuted"]
+        + DRIVER_ANALYSIS,
+        DELTA_LOG_READ
+        + ["org.apache.spark.sql.execution.QueryExecution.eagerlyExecuteCommands"]
+        + DRIVER_ANALYSIS,
+        DELTA_LOG_READ
+        + ["org.apache.spark.sql.delta.OptimisticTransaction.commit"]
+        + DRIVER_ANALYSIS,
+        DELTA_LOG_READ
+        + ["org.apache.spark.sql.delta.files.TransactionalWrite.writeFiles"]
+        + DRIVER_ANALYSIS,
+        DELTA_LOG_READ + ["org.apache.spark.sql.DataFrameWriter.save"] + DRIVER_ANALYSIS,
+        DELTA_LOG_READ
+        + ["org.apache.spark.sql.execution.datasources.FileFormatWriter.write"]
+        + DRIVER_ANALYSIS,
+    ],
+)
+def test_abfs_metadata_without_prewrite_proof_is_not_an_initial_lookup(frames):
+    assert not initial_catalog_lookup(_spark_failure(frames, ABFS_FAILURES[0][1]))
 
 
 def test_nested_cause_is_not_evidence_of_initial_lookup():
@@ -595,6 +664,25 @@ def _dbt(sql, node="model.p.a"):
 ENSURE = _dbt("create database if not exists insights_raw.dbo")
 
 
+def test_statement_retry_opt_out_still_signals_catalog_backpressure(session):
+    session.manager.get_thread_connection().credentials.session_statement_retries = False
+    session.manager._job_retry_policy = PRE_WRITE
+    limiter = session.manager._backpressure = CatalogBackpressure(64, 16, 120)
+    failure = _spark_failure(FUTURE_WAIT + DRIVER_ANALYSIS, FUTURE_TIMEOUT)
+    session.spark.sql.side_effect = failure
+
+    with (
+        mock.patch("dbt.adapters.fabricspark.connections.time.sleep") as sleep,
+        pytest.raises(DbtRuntimeError, match="Future timed out") as caught,
+    ):
+        session.manager.add_query(ENSURE, auto_begin=False)
+
+    assert caught.value.__context__ is failure
+    session.spark.sql.assert_called_once()
+    sleep.assert_not_called()
+    assert limiter.limit == 32
+
+
 def test_prewrite_catalog_failures_retry_without_history_checks(session):
     session.manager._job_retry_policy = PRE_WRITE
     session.manager._backpressure = CatalogBackpressure(64, 16, 120)
@@ -608,6 +696,73 @@ def test_prewrite_catalog_failures_retry_without_history_checks(session):
     delays = [call.args[0] for call in session.sleep.call_args_list]
     assert 15 <= delays[0] <= 30 and all(30 <= delay <= 60 for delay in delays[1:])
     assert session.manager._backpressure.limit == 16
+
+
+@pytest.mark.parametrize("method, message", ABFS_FAILURES)
+@pytest.mark.parametrize("tagged", [False, True])
+def test_abfs_metadata_uses_analysis_budget_and_backpressure(session, method, message, tagged):
+    session.manager._job_retry_policy = replace(PRE_WRITE, patterns=())
+    session.manager.get_thread_connection().credentials.connect_retries = 1
+    session.manager._backpressure = CatalogBackpressure(64, 16, 120)
+    frames = [DELTA_LOG_READ[0], ABFS_CLIENT + method] + DELTA_LOG_READ[2:] + DRIVER_ANALYSIS
+    failure = _spark_failure(frames, message)
+    session.spark.sql.side_effect = [failure] * 7 + [mock.Mock()]
+    sql = (
+        CTAS.format(option=RECEIPT_OPTION)
+        if tagged
+        else "select * from source where false limit 0"
+    )
+
+    with mock.patch("dbt.adapters.fabricspark.connections.time.sleep") as sleep:
+        session.manager.add_query(sql, auto_begin=False)
+
+    assert session.spark.sql.call_args_list == [mock.call(TAGGED if tagged else sql)] * 8
+    session.verify.assert_not_called()
+    assert session.manager._backpressure.limit == 16
+    delays = [call.args[0] for call in sleep.call_args_list]
+    assert 15 <= delays[0] <= 30 and all(30 <= delay <= 60 for delay in delays[1:])
+
+
+@pytest.mark.parametrize("enabled, attempts", [(True, 8), (False, 2)])
+def test_abfs_metadata_attempt_cap_and_analysis_opt_out(session, enabled, attempts):
+    session.manager._job_retry_policy = replace(
+        PRE_WRITE, patterns=(), pre_write_max_attempts=8 if enabled else 0
+    )
+    session.manager.get_thread_connection().credentials.connect_retries = 1
+    failure = _spark_failure(DELTA_LOG_READ + DRIVER_ANALYSIS, ABFS_FAILURES[0][1])
+    session.spark.sql.side_effect = failure
+
+    with (
+        mock.patch("dbt.adapters.fabricspark.connections.time.sleep"),
+        pytest.raises(Exception, match="OperationTimedOut"),
+    ):
+        session.manager.add_query("select * from source where false limit 0", auto_begin=False)
+
+    assert session.spark.sql.call_count == attempts
+    session.verify.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "execution",
+    [
+        ["org.apache.spark.sql.delta.OptimisticTransaction.commit"] + DRIVER_ANALYSIS,
+        ["org.apache.spark.sql.execution.QueryExecution.commandExecuted"] + DRIVER_ANALYSIS,
+        POST_COMMIT,
+        DRIVER_ANALYSIS[:-1] + ["example.NestedCommand.run"] + DRIVER_ANALYSIS,
+    ],
+)
+def test_abfs_after_execution_keeps_receipt_checks(session, execution):
+    session.manager._job_retry_policy = PRE_WRITE
+    session.manager._backpressure = CatalogBackpressure(64, 16, 120)
+    session.verify.side_effect = UnverifiedDeltaWrite("unverified commit")
+    failure = _spark_failure(DELTA_LOG_READ + execution, ABFS_FAILURES[0][1])
+
+    with pytest.raises(DbtRuntimeError, match="unverified commit.*not run again"):
+        _run(session, [failure])
+
+    assert session.sql == [TAGGED]
+    session.verify.assert_called_once_with("first")
+    assert session.manager._backpressure.limit == 64
 
 
 @pytest.mark.parametrize("window, submissions", [(3600, 8), (100, 3)])

@@ -93,20 +93,6 @@ GUARDED_REFRESH_LIFECYCLE_REASONS = frozenset(
 )
 
 
-def _has_openivm_capability(execute: Callable, capability: str) -> bool:
-    _, result = execute("SET spark.openivm.capabilities", auto_begin=False, fetch=True)
-    if (
-        result is None
-        or tuple(getattr(result, "column_names", ())) != ("key", "value")
-        or len(getattr(result, "rows", ())) != 1
-    ):
-        raise DbtRuntimeError("Could not read the OpenIVM extension capabilities")
-    key, value = result.rows[0]
-    if key != "spark.openivm.capabilities" or not isinstance(value, str):
-        raise DbtRuntimeError("Invalid OpenIVM extension capability response")
-    return capability in {item.strip() for item in value.split(",")}
-
-
 def _as_bool(value: Any, default: Optional[bool]) -> Optional[bool]:
     """Coerce a Jinja/YAML/env value to a bool, returning ``default`` if absent.
 
@@ -256,16 +242,22 @@ class FabricSparkAdapter(SQLAdapter):
         wrapper = self.connections.get_thread_connection().handle
         if not isinstance(wrapper, SessionConnectionWrapper):
             return False
-        return wrapper.handle.supports_openivm_guarded_refresh(self._discover_guarded_refresh)
+        return wrapper.handle.supports_openivm_capability(
+            "ensure_refresh_v2", self._discover_openivm_capabilities
+        )
 
-    def _discover_guarded_refresh(self) -> bool:
+    def _discover_openivm_capabilities(self) -> frozenset[str]:
         _, result = self.execute("SET spark.openivm.capabilities", auto_begin=False, fetch=True)
-        if tuple(result.column_names) != ("key", "value") or len(result.rows) != 1:
+        if (
+            result is None
+            or tuple(getattr(result, "column_names", ())) != ("key", "value")
+            or len(getattr(result, "rows", ())) != 1
+        ):
             raise DbtRuntimeError("Could not read the OpenIVM extension capabilities")
         key, value = result.rows[0]
         if key != "spark.openivm.capabilities" or not isinstance(value, str):
             raise DbtRuntimeError("Invalid OpenIVM extension capability response")
-        return "ensure_refresh_v2" in {item.strip() for item in value.split(",")}
+        return frozenset(item.strip() for item in value.split(","))
 
     @available
     def run_guarded_materialized_view_refresh(self, caller) -> str:
@@ -414,12 +406,9 @@ class FabricSparkAdapter(SQLAdapter):
         wrapper = self.connections.get_thread_connection().handle
         if not isinstance(wrapper, SessionConnectionWrapper):
             return False
-        return wrapper.handle.supports_openivm_guarded_refresh_eligibility(
-            self._discover_guarded_refresh_eligibility
+        return wrapper.handle.supports_openivm_capability(
+            "ensure_refresh_eligibility_v1", self._discover_openivm_capabilities
         )
-
-    def _discover_guarded_refresh_eligibility(self) -> bool:
-        return _has_openivm_capability(self.execute, "ensure_refresh_eligibility_v1")
 
     @available
     def supports_guarded_materialized_view_refresh_table_id(self) -> bool:
@@ -428,12 +417,9 @@ class FabricSparkAdapter(SQLAdapter):
         wrapper = self.connections.get_thread_connection().handle
         if not isinstance(wrapper, SessionConnectionWrapper):
             return False
-        return wrapper.handle.supports_openivm_guarded_refresh_table_id(
-            self._discover_guarded_refresh_table_id
+        return wrapper.handle.supports_openivm_capability(
+            "ensure_refresh_table_id_v1", self._discover_openivm_capabilities
         )
-
-    def _discover_guarded_refresh_table_id(self) -> bool:
-        return _has_openivm_capability(self.execute, "ensure_refresh_table_id_v1")
 
     @available
     def materialized_view_refresh_is_eligible(

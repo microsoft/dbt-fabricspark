@@ -108,7 +108,7 @@
     {% if existing_relation is none %}
       {% call adapter.measure_materialized_view_phase('adapter.create_guard_statement') %}
         {% call statement('ensure_materialized_view') %}
-          {{ create_sql | replace('CREATE MATERIALIZED VIEW', 'CREATE MATERIALIZED VIEW IF NOT EXISTS') }}
+          {{ create_sql | replace('CREATE MATERIALIZED VIEW', 'CREATE MATERIALIZED VIEW IF NOT EXISTS', 1) }}
         {% endcall %}
       {% endcall %}
     {% endif %}

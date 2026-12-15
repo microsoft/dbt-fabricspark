@@ -41,8 +41,12 @@ A retryable failure gets a separate, larger budget when the adapter can prove
 that resubmitting the statement cannot repeat a write:
 
 - In session mode, the Spark stack shows the failure happened while the driver's
-  top-level analysis read the OneLake catalog, before the command ran (see the
-  next section).
+  top-level analysis read the OneLake catalog or listed Delta-log metadata,
+  before the command ran (see the next section). This includes retryable ABFS
+  `listPath` and `getPathStatus` failures through `AzureLogStoreWildfire.listFrom`
+  and Delta initial-snapshot loading. A storage error message or `_delta_log`
+  URL alone is not proof; data reads, writes, commits and nested command analysis
+  do not qualify.
 - The statement is `CREATE DATABASE|SCHEMA|NAMESPACE IF NOT EXISTS`, which is
   idempotent.
 

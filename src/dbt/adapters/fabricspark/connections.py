@@ -609,9 +609,7 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     return
                 except Exception as e:
                     last_error = e
-                    if self.retries_disabled() or not getattr(
-                        connection.credentials, "session_statement_retries", True
-                    ):
+                    if self.retries_disabled():
                         raise
 
                     message = str(e).lower()
@@ -657,6 +655,8 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     pre_write_budget = pre_write and not is_retry_all_fallback
                     if pre_write_budget and backpressure:
                         backpressure.signal()
+                    if not getattr(connection.credentials, "session_statement_retries", True):
+                        raise
                     if pre_write_budget and retry_policy.pre_write_enabled:
                         attempt_limit = retry_policy.pre_write_max_attempts
                         backoff = retry_policy.jittered_delay_for_attempt

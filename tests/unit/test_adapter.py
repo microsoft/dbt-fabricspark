@@ -8,6 +8,7 @@ from dbt_common.exceptions import DbtRuntimeError
 import dbt.flags as flags
 from dbt.adapters.contracts.relation import RelationType
 from dbt.adapters.fabricspark import FabricSparkAdapter, FabricSparkRelation
+from dbt.adapters.fabricspark.session import SessionConnectionWrapper
 from dbt.adapters.fabricspark.session_retry import SessionCancelled
 
 from .utils import config_from_parts_or_dicts
@@ -36,16 +37,44 @@ class TestSparkAdapter(unittest.TestCase):
         relation = FabricSparkRelation.create(schema="test", identifier="target")
         for enabled, attempts in [(True, 2), (False, 1)]:
             config.credentials.session_statement_retries = enabled
+            wrapper = mock.Mock(spec=SessionConnectionWrapper, handle=mock.Mock())
             with (
                 self.subTest(enabled=enabled),
                 mock.patch.object(
                     adapter, "execute_macro", side_effect=DbtRuntimeError("temporary failure")
                 ) as describe,
-                mock.patch("time.sleep"),
+                mock.patch.object(
+                    adapter.connections,
+                    "get_thread_connection",
+                    return_value=mock.Mock(handle=wrapper),
+                ),
                 self.assertRaisesRegex(DbtRuntimeError, "temporary failure"),
             ):
                 adapter.get_columns_in_relation(relation)
             self.assertEqual(describe.call_count, attempts)
+            if enabled:
+                wrapper.handle.wait_for_retry.assert_called_once_with(2)
+            else:
+                wrapper.handle.wait_for_retry.assert_not_called()
+
+    def test_cancelled_column_lookup_backoff_does_not_retry(self):
+        adapter = FabricSparkAdapter(self._get_target_session(self.project_cfg), self.mp_context)
+        relation = FabricSparkRelation.create(schema="test", identifier="target")
+        wrapper = mock.Mock(spec=SessionConnectionWrapper, handle=mock.Mock())
+        wrapper.handle.wait_for_retry.side_effect = SessionCancelled("session cancelled")
+        with (
+            mock.patch.object(
+                adapter, "execute_macro", side_effect=DbtRuntimeError("temporary failure")
+            ) as describe,
+            mock.patch.object(
+                adapter.connections,
+                "get_thread_connection",
+                return_value=mock.Mock(handle=wrapper),
+            ),
+            self.assertRaises(SessionCancelled),
+        ):
+            adapter.get_columns_in_relation(relation)
+        describe.assert_called_once()
 
     def test_cancelled_column_lookup_does_not_retry(self):
         adapter = FabricSparkAdapter(self._get_target_session(self.project_cfg), self.mp_context)

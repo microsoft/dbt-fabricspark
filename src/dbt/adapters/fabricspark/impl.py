@@ -1112,6 +1112,8 @@ class FabricSparkAdapter(SQLAdapter):
         return pos
 
     def get_columns_in_relation(self, relation: BaseRelation) -> List[FabricSparkColumn]:
+        from dbt.adapters.fabricspark.session import SessionConnectionWrapper
+
         columns = []
         # Retry once on transient errors — Fabric Livy sessions can
         # occasionally return errors under concurrent load.
@@ -1135,7 +1137,11 @@ class FabricSparkAdapter(SQLAdapter):
                     import time as _time
 
                     logger.debug(f"Retrying get_columns_in_relation for {relation}: {errmsg}")
-                    _time.sleep(2)
+                    wrapper = self.connections.get_thread_connection().handle
+                    if isinstance(wrapper, SessionConnectionWrapper):
+                        wrapper.handle.wait_for_retry(2)
+                    else:
+                        _time.sleep(2)
                     continue
                 raise e
         return columns

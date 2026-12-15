@@ -68,7 +68,11 @@
   {% set use_guarded_refresh = guard_target is not none and adapter.supports_guarded_materialized_view_refresh() %}
   {% set existing_relation = none if use_guarded_refresh else load_cached_relation(target_relation) %}
   {% call adapter.measure_materialized_view_phase('adapter.namespace_ensure') %}
-    {% do ensure_database_exists(target_relation.schema, database=target_relation.database, workspace=target_relation.workspace) %}
+    {% if use_guarded_refresh and not target_relation.workspace %}
+      {% do ensure_database_exists(target_relation.without_identifier().render()) %}
+    {% else %}
+      {% do ensure_database_exists(target_relation.schema, database=target_relation.database, workspace=target_relation.workspace) %}
+    {% endif %}
   {% endcall %}
 
   {% set create_sql %}

@@ -28,12 +28,16 @@ def _materialize(
     supported=True,
     guard_row=None,
     guard_error=None,
-    rendered_relation="`analytics`.`dbo`.mv_example",
+    rendered_relation="`analytics`.`dbo`.`mv_example`",
+    namespace_statements=None,
 ):
     """Render the real materialization body with dbt side effects stubbed."""
     relation = MagicMock()
-    relation.__str__.return_value = "`analytics`.`dbo`.`mv_example`"
+    relation.__str__.return_value = rendered_relation
     relation.render.return_value = rendered_relation
+    relation.without_identifier.return_value.render.return_value = rendered_relation.rsplit(
+        ".", 1
+    )[0]
     relation.incorporate.return_value = relation
     relation.schema = "dbo"
     relation.database = "analytics"
@@ -65,6 +69,28 @@ def _materialize(
             adapter, target, **kwargs
         )
     )
+    ensure_namespace = MagicMock()
+    if namespace_statements is not None:
+
+        def record_namespace(name, caller):
+            namespace_statements.append(" ".join(caller().split()))
+            return ""
+
+        schema_macros = MACRO.parents[1] / "adapters/schema.sql"
+        module = (
+            Environment(extensions=["jinja2.ext.do"])
+            .from_string(schema_macros.read_text())
+            .make_module(
+                {
+                    "adapter": SimpleNamespace(
+                        is_session_method=lambda: True, is_lakehouse_schemas_enabled=lambda: True
+                    ),
+                    "statement": record_namespace,
+                }
+            )
+        )
+        ensure_namespace = module.fabricspark__ensure_database_exists
+
     config = MagicMock()
     config.get.side_effect = lambda key, default=None: {"on_query_change": policy}.get(
         key, default
@@ -103,7 +129,7 @@ def _materialize(
         "local_md5": lambda code: QUERY_HASH,
         "this": relation,
         "load_cached_relation": lambda target: relation if exists else None,
-        "ensure_database_exists": MagicMock(),
+        "ensure_database_exists": ensure_namespace,
         "run_hooks": lambda *args, **kwargs: "",
         "pre_hooks": [],
         "post_hooks": [],
@@ -156,21 +182,25 @@ def test_probe_matches_exact_guarded_refresh_capability(advertised, supported):
 def test_guarded_refresh_falls_back_only_on_authoritative_absence(status, outcome):
     refreshed = status == "refreshed"
     proof = ["delta-table-id", "refresh-id", outcome] if refreshed else [None] * 3
+    namespace_statements = []
+    target = "`Analytics.QA`.`d``bo`.mv_example"
     adapter, _, statements, run = _materialize(
         guarded=True,
         policy="fail",
-        rendered_relation="`Analytics.QA`.`d``bo`.mv_example",
+        rendered_relation=target,
+        namespace_statements=namespace_statements,
         guard_row=[status, QUERY_HASH, "`Analytics.QA`.`d``bo`.`mv_example`", *proof],
     )
     run()
-    assert "EXPECT QUERY HASH" in statements[0]
+    assert namespace_statements == ["create database if not exists `Analytics.QA`.`d``bo`"]
+    assert statements[0].startswith(f"REFRESH MATERIALIZED VIEW {target} EXPECT QUERY HASH ")
     if refreshed:
         assert len(statements) == 1
         adapter.get_materialized_view_query_hash.assert_not_called()
     else:
-        assert statements[1].startswith("CREATE MATERIALIZED VIEW IF NOT EXISTS ")
+        assert statements[1].startswith(f"CREATE MATERIALIZED VIEW IF NOT EXISTS {target} ")
         assert "where action = 'CREATE MATERIALIZED VIEW'" in statements[1]
-        assert statements[2].startswith("REFRESH MATERIALIZED VIEW ")
+        assert statements[2] == f"REFRESH MATERIALIZED VIEW {target}"
         adapter.get_materialized_view_query_hash.assert_called_once()
 
 
@@ -223,7 +253,6 @@ def test_four_part_target_keeps_legacy_without_a_guard_probe():
         policy="fail",
         rendered_relation="`Workspace One`.`analytics`.`dbo`.mv_example",
     )
-    relation.__str__.return_value = relation.render.return_value
     run()
     adapter.supports_guarded_materialized_view_refresh.assert_not_called()
     assert statements == ["REFRESH MATERIALIZED VIEW `Workspace One`.`analytics`.`dbo`.mv_example"]

@@ -58,8 +58,8 @@ def _materialize(
     )
     guard_table = agate.Table(
         [guard_row] if guard_row is not None else [],
-        ["status", "query_hash", "target", "target_table_id", "refresh_id", "outcome"],
-        column_types=[agate.Text()] * 6,
+        ["status", "query_hash", "target", "target_table_id", "refresh_id", "outcome", "reason"],
+        column_types=[agate.Text()] * 7,
     )
     rows = [] if stored_hash is None else [["query_hash", stored_hash]]
     adapter.execute.return_value = (None, agate.Table(rows, ["key", "value"]))
@@ -169,19 +169,22 @@ def test_probe_matches_exact_guarded_refresh_capability(advertised, supported):
 
 
 @pytest.mark.parametrize(
-    ("status", "outcome"),
+    ("status", "outcome", "reason"),
     [
-        ("refreshed", "no_pending_deltas"),
-        ("refreshed", "noop_fast_exit"),
-        ("refreshed", "runtime_empty_delta_skip"),
-        ("refreshed", "incremental_executed"),
-        ("refreshed", "full_refresh_executed"),
-        ("absent", None),
+        ("refreshed", "no_pending_deltas", None),
+        ("refreshed", "no_pending_deltas", "policy_full"),
+        ("refreshed", "noop_fast_exit", None),
+        ("refreshed", "cdf_net_zero_skip", None),
+        ("refreshed", "runtime_empty_delta_skip", None),
+        ("refreshed", "incremental_executed", None),
+        ("refreshed", "correctness_repair_executed", "snapshot_bound_cdf_recompute"),
+        ("refreshed", "full_refresh_executed", "policy_full"),
+        ("absent", None, None),
     ],
 )
-def test_guarded_refresh_falls_back_only_on_authoritative_absence(status, outcome):
+def test_guarded_refresh_falls_back_only_on_authoritative_absence(status, outcome, reason):
     refreshed = status == "refreshed"
-    proof = ["delta-table-id", "refresh-id", outcome] if refreshed else [None] * 3
+    proof = ["delta-table-id", "refresh-id", outcome, reason] if refreshed else [None] * 4
     namespace_statements = []
     target = "`Analytics.QA`.`d``bo`.mv_example"
     adapter, _, statements, run = _materialize(
@@ -211,7 +214,15 @@ def test_guarded_refresh_skips_namespace_ddl_for_one_part_target():
         policy="fail",
         rendered_relation="mv_daily",
         namespace_statements=namespace_statements,
-        guard_row=["refreshed", QUERY_HASH, "`mv_daily`", "table", "refresh", "noop_fast_exit"],
+        guard_row=[
+            "refreshed",
+            QUERY_HASH,
+            "`mv_daily`",
+            "table",
+            "refresh",
+            "noop_fast_exit",
+            None,
+        ],
     )
     run()
     assert namespace_statements == []
@@ -221,27 +232,27 @@ def test_guarded_refresh_skips_namespace_ddl_for_one_part_target():
 
 
 def test_guarded_refresh_engine_and_malformed_proof_errors_never_replay():
+    target = "`analytics`.`dbo`.`mv_example`"
     for error, proof in (
         (DbtRuntimeError("hash mismatch"), None),
-        (None, ["absent", "wrong_hash", "`analytics`.`dbo`.`mv_example`", None, None, None]),
-        (None, ["absent", QUERY_HASH, "`dbo`.`mv_example`", None, None, None]),
-        (None, ["absent", QUERY_HASH, "`analytics`.`dbo`.`mv_example`", "table", None, None]),
+        (None, ["absent", "wrong_hash", target, None, None, None, None]),
+        (None, ["absent", QUERY_HASH, "`dbo`.`mv_example`", None, None, None, None]),
+        (None, ["absent", QUERY_HASH, target, "table", None, None, None]),
+        (None, ["absent", QUERY_HASH, target, None, None, None, "policy_full"]),
         (
             None,
-            ["refreshed", QUERY_HASH, "`other`.`dbo`.`mv_example`", "id", "r", "noop_fast_exit"],
+            [
+                "refreshed",
+                QUERY_HASH,
+                "`other`.`dbo`.`mv_example`",
+                "id",
+                "r",
+                "noop_fast_exit",
+                None,
+            ],
         ),
         *(
-            (
-                None,
-                [
-                    "refreshed",
-                    QUERY_HASH,
-                    "`analytics`.`dbo`.`mv_example`",
-                    "table",
-                    "refresh",
-                    outcome,
-                ],
-            )
+            (None, ["refreshed", QUERY_HASH, target, "table", "refresh", outcome, None])
             for outcome in ("refresh_failed", "source_versions_already_applied", "unknown")
         ),
     ):
@@ -368,13 +379,37 @@ def test_new_target_still_creates_then_refreshes():
     assert statements[1].startswith("REFRESH MATERIALIZED VIEW ")
 
 
-ELIGIBILITY_COLUMNS = ("status", "query_hash", "target", "target_table_id", "reason")
+ELIGIBILITY_COLUMNS = (
+    "status",
+    "query_hash",
+    "target",
+    "target_table_id",
+    "reason",
+    "refresh_policy",
+)
 ELIGIBILITY_TARGET = "`Analytics.QA`.`d``bo`.`mv_example`"
 DELTA_TABLE_ID = "79097174-f726-45b5-af69-134c6ba73333"
 
 
 def _eligibility_result(rows, columns=ELIGIBILITY_COLUMNS):
     return agate.Table(rows, columns, column_types=[agate.Text()] * len(columns))
+
+
+def test_guarded_refresh_retains_legacy_result_contracts():
+    target = ELIGIBILITY_TARGET
+    proof = agate.Table(
+        [["refreshed", QUERY_HASH, target, DELTA_TABLE_ID, "refresh", "incremental_executed"]],
+        ["status", "query_hash", "target", "target_table_id", "refresh_id", "outcome"],
+    )
+    eligibility = _eligibility_result(
+        [["eligible", QUERY_HASH, target, DELTA_TABLE_ID, None]], ELIGIBILITY_COLUMNS[:-1]
+    )
+    adapter = object.__new__(FabricSparkAdapter)
+    assert adapter.materialized_view_was_refreshed(proof, QUERY_HASH, target)
+    assert (
+        adapter.materialized_view_refresh_eligible_table_id(eligibility, QUERY_HASH, target)
+        == DELTA_TABLE_ID
+    )
 
 
 @pytest.mark.parametrize(
@@ -473,18 +508,23 @@ def test_table_id_capability_is_only_available_to_session_connections():
 
 
 @pytest.mark.parametrize(
-    ("status", "table_id", "reason", "expected"),
+    ("status", "table_id", "reason", "policy", "expected"),
     [
-        ("eligible", "table-id", None, True),
-        ("lifecycle_required", None, "registration_missing", False),
-        ("lifecycle_required", None, "legacy_identity_missing", False),
-        ("lifecycle_required", None, "query_hash_policy", False),
-        ("lifecycle_required", None, "public_relation_missing", False),
-        ("lifecycle_required", None, "async_unsupported", False),
+        ("eligible", "table-id", None, "AUTO", True),
+        ("eligible", "table-id", None, "FULL", True),
+        ("lifecycle_required", None, "registration_missing", None, False),
+        ("lifecycle_required", None, "legacy_identity_missing", "AUTO", False),
+        ("lifecycle_required", None, "query_hash_policy", "INCREMENTAL", False),
+        ("lifecycle_required", None, "public_relation_missing", "FULL", False),
+        ("lifecycle_required", None, "async_unsupported", "INCREMENTAL STRICT", False),
     ],
 )
-def test_eligibility_accepts_only_authoritative_dispositions(status, table_id, reason, expected):
-    result = _eligibility_result([[status, QUERY_HASH, ELIGIBILITY_TARGET, table_id, reason]])
+def test_eligibility_accepts_only_authoritative_dispositions(
+    status, table_id, reason, policy, expected
+):
+    result = _eligibility_result(
+        [[status, QUERY_HASH, ELIGIBILITY_TARGET, table_id, reason, policy]]
+    )
     assert (
         FabricSparkAdapter.materialized_view_refresh_is_eligible(
             None, result, QUERY_HASH, ELIGIBILITY_TARGET
@@ -496,15 +536,32 @@ def test_eligibility_accepts_only_authoritative_dispositions(status, table_id, r
 @pytest.mark.parametrize(
     "row",
     [
-        ["eligible", QUERY_HASH, ELIGIBILITY_TARGET, None, None],
-        ["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "   ", None],
-        ["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "table-id", "registration_missing"],
-        ["lifecycle_required", QUERY_HASH, ELIGIBILITY_TARGET, "table-id", "registration_missing"],
-        ["lifecycle_required", QUERY_HASH, ELIGIBILITY_TARGET, None, None],
-        ["lifecycle_required", QUERY_HASH, ELIGIBILITY_TARGET, None, "unknown"],
-        ["absent", QUERY_HASH, ELIGIBILITY_TARGET, None, None],
-        ["eligible", "b" * 32, ELIGIBILITY_TARGET, "table-id", None],
-        ["eligible", QUERY_HASH, "`other`.`dbo`.`mv_example`", "table-id", None],
+        ["eligible", QUERY_HASH, ELIGIBILITY_TARGET, None, None, "AUTO"],
+        ["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "   ", None, "AUTO"],
+        ["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "table-id", "registration_missing", "AUTO"],
+        ["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "table-id", None, None],
+        ["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "table-id", None, "unknown"],
+        [
+            "lifecycle_required",
+            QUERY_HASH,
+            ELIGIBILITY_TARGET,
+            "table-id",
+            "registration_missing",
+            None,
+        ],
+        ["lifecycle_required", QUERY_HASH, ELIGIBILITY_TARGET, None, None, "AUTO"],
+        ["lifecycle_required", QUERY_HASH, ELIGIBILITY_TARGET, None, "unknown", "AUTO"],
+        [
+            "lifecycle_required",
+            QUERY_HASH,
+            ELIGIBILITY_TARGET,
+            None,
+            "registration_missing",
+            "AUTO",
+        ],
+        ["absent", QUERY_HASH, ELIGIBILITY_TARGET, None, None, None],
+        ["eligible", "b" * 32, ELIGIBILITY_TARGET, "table-id", None, "AUTO"],
+        ["eligible", QUERY_HASH, "`other`.`dbo`.`mv_example`", "table-id", None, "AUTO"],
     ],
 )
 def test_eligibility_rejects_forged_or_unrecognized_proofs(row):
@@ -520,25 +577,31 @@ def test_eligibility_rejects_forged_or_unrecognized_proofs(row):
         (None, QUERY_HASH, ELIGIBILITY_TARGET),
         (_eligibility_result([]), QUERY_HASH, ELIGIBILITY_TARGET),
         (
-            _eligibility_result([["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "id", None]] * 2),
-            QUERY_HASH,
-            ELIGIBILITY_TARGET,
-        ),
-        (
             _eligibility_result(
-                [["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "id", None]],
-                ("reason", "query_hash", "target", "target_table_id", "status"),
+                [["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "id", None, "AUTO"]] * 2
             ),
             QUERY_HASH,
             ELIGIBILITY_TARGET,
         ),
         (
-            _eligibility_result([["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "id", None]]),
+            _eligibility_result(
+                [["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "id", None, "AUTO"]],
+                ("reason", "query_hash", "target", "target_table_id", "status", "refresh_policy"),
+            ),
+            QUERY_HASH,
+            ELIGIBILITY_TARGET,
+        ),
+        (
+            _eligibility_result(
+                [["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "id", None, "AUTO"]]
+            ),
             "A" * 32,
             ELIGIBILITY_TARGET,
         ),
         (
-            _eligibility_result([["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "id", None]]),
+            _eligibility_result(
+                [["eligible", QUERY_HASH, ELIGIBILITY_TARGET, "id", None, "AUTO"]]
+            ),
             QUERY_HASH,
             "analytics.dbo.mv_example",
         ),
@@ -551,7 +614,7 @@ def test_eligibility_rejects_invalid_shapes_and_expected_identities(result, quer
 
 def test_eligible_table_id_returns_exact_canonical_uuid():
     result = _eligibility_result(
-        [["eligible", QUERY_HASH, ELIGIBILITY_TARGET, DELTA_TABLE_ID, None]]
+        [["eligible", QUERY_HASH, ELIGIBILITY_TARGET, DELTA_TABLE_ID, None, "INCREMENTAL STRICT"]]
     )
     assert (
         object.__new__(FabricSparkAdapter).materialized_view_refresh_eligible_table_id(
@@ -563,7 +626,16 @@ def test_eligible_table_id_returns_exact_canonical_uuid():
 
 def test_eligible_table_id_returns_none_for_valid_lifecycle_decline():
     result = _eligibility_result(
-        [["lifecycle_required", QUERY_HASH, ELIGIBILITY_TARGET, None, "registration_missing"]]
+        [
+            [
+                "lifecycle_required",
+                QUERY_HASH,
+                ELIGIBILITY_TARGET,
+                None,
+                "registration_missing",
+                None,
+            ]
+        ]
     )
     assert (
         object.__new__(FabricSparkAdapter).materialized_view_refresh_eligible_table_id(
@@ -575,7 +647,9 @@ def test_eligible_table_id_returns_none_for_valid_lifecycle_decline():
 
 @pytest.mark.parametrize("table_id", ["not-a-uuid", "79097174-F726-45B5-AF69-134C6BA73333"])
 def test_eligible_table_id_rejects_noncanonical_uuid(table_id):
-    result = _eligibility_result([["eligible", QUERY_HASH, ELIGIBILITY_TARGET, table_id, None]])
+    result = _eligibility_result(
+        [["eligible", QUERY_HASH, ELIGIBILITY_TARGET, table_id, None, "AUTO"]]
+    )
     with pytest.raises(DbtRuntimeError, match="invalid Delta table ID"):
         object.__new__(FabricSparkAdapter).materialized_view_refresh_eligible_table_id(
             result, QUERY_HASH, ELIGIBILITY_TARGET

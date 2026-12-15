@@ -73,8 +73,10 @@ GUARDED_REFRESH_SUCCESS_OUTCOMES = frozenset(
     {
         "no_pending_deltas",
         "noop_fast_exit",
+        "cdf_net_zero_skip",
         "runtime_empty_delta_skip",
         "incremental_executed",
+        "correctness_repair_executed",
         "full_refresh_executed",
     }
 )
@@ -92,6 +94,7 @@ GUARDED_REFRESH_LIFECYCLE_REASONS = frozenset(
         "async_unsupported",
     }
 )
+GUARDED_REFRESH_POLICIES = frozenset({"AUTO", "FULL", "INCREMENTAL", "INCREMENTAL STRICT"})
 
 
 def _as_bool(value: Any, default: Optional[bool]) -> Optional[bool]:
@@ -269,13 +272,29 @@ class FabricSparkAdapter(SQLAdapter):
     def materialized_view_was_refreshed(
         self, result: "agate.Table", query_hash: str, expected_target: str
     ) -> bool:
-        columns = ("status", "query_hash", "target", "target_table_id", "refresh_id", "outcome")
-        if tuple(result.column_names) != columns or len(result.rows) != 1:
+        from agate import Table
+
+        columns = (
+            "status",
+            "query_hash",
+            "target",
+            "target_table_id",
+            "refresh_id",
+            "outcome",
+        )
+        if (
+            not isinstance(result, Table)
+            or tuple(result.column_names) not in (columns, (*columns, "reason"))
+            or len(result.rows) != 1
+        ):
             raise DbtRuntimeError("Guarded materialized view refresh returned an invalid result")
-        status, observed_hash, target, table_id, refresh_id, outcome = result.rows[0]
+        status, observed_hash, target, table_id, refresh_id, outcome, *reason_column = result.rows[
+            0
+        ]
+        reason = reason_column[0] if reason_column else None
         if observed_hash != query_hash or target != expected_target:
             raise DbtRuntimeError("Guarded materialized view refresh returned an invalid identity")
-        proof = (table_id, refresh_id, outcome)
+        proof = (table_id, refresh_id, outcome, reason)
         if status == "absent" and all(value is None for value in proof):
             return False
         if (
@@ -283,6 +302,7 @@ class FabricSparkAdapter(SQLAdapter):
             and all(isinstance(value, str) and value.strip() for value in (table_id, refresh_id))
             and isinstance(outcome, str)
             and outcome in GUARDED_REFRESH_SUCCESS_OUTCOMES
+            and (reason is None or (isinstance(reason, str) and reason.strip()))
         ):
             return True
         raise DbtRuntimeError("Guarded materialized view refresh returned an invalid outcome")
@@ -431,7 +451,7 @@ class FabricSparkAdapter(SQLAdapter):
         columns = ("status", "query_hash", "target", "target_table_id", "reason")
         if (
             not isinstance(result, Table)
-            or tuple(result.column_names) != columns
+            or tuple(result.column_names) not in (columns, (*columns, "refresh_policy"))
             or len(result.rows) != 1
         ):
             raise DbtRuntimeError(
@@ -444,16 +464,21 @@ class FabricSparkAdapter(SQLAdapter):
             or _GUARDED_QUOTED_TARGET.fullmatch(expected_target) is None
         ):
             raise DbtRuntimeError("Materialized view refresh eligibility has an invalid identity")
-        status, observed_hash, target, table_id, reason = result.rows[0]
+        status, observed_hash, target, table_id, reason, *policy_column = result.rows[0]
+        policy = policy_column[0] if policy_column else None
         if observed_hash != query_hash or target != expected_target:
             raise DbtRuntimeError(
                 "Materialized view refresh eligibility returned an invalid identity"
             )
+        valid_registered_policy = not policy_column or (
+            isinstance(policy, str) and policy in GUARDED_REFRESH_POLICIES
+        )
         if (
             status == "eligible"
             and isinstance(table_id, str)
             and table_id.strip()
             and reason is None
+            and valid_registered_policy
         ):
             return True
         if (
@@ -461,6 +486,7 @@ class FabricSparkAdapter(SQLAdapter):
             and table_id is None
             and isinstance(reason, str)
             and reason in GUARDED_REFRESH_LIFECYCLE_REASONS
+            and (policy is None if reason == "registration_missing" else valid_registered_policy)
         ):
             return False
         raise DbtRuntimeError(

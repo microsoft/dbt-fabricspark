@@ -14,6 +14,7 @@ from dbt.adapters.fabricspark._sql_utils import (
     _quoted_end,
     strip_block_comments,
 )
+from dbt.adapters.fabricspark.session_retry import SessionCancelled
 
 logger = AdapterLogger("Microsoft Fabric-Spark")
 
@@ -118,6 +119,8 @@ class NamespaceCache:
             if not current:
                 yield False
                 return
+            if isinstance(flight.error, SessionCancelled):
+                raise SessionCancelled(flight.error.msg) from flight.error
             if flight.error is not None:
                 raise DbtRuntimeError(
                     f"Concurrent ensure of namespace {name} failed: {flight.error}"

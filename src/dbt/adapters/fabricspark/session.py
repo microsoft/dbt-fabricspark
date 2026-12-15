@@ -12,7 +12,7 @@ import uuid
 from contextlib import contextmanager
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, Tuple, Union
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 from dbt_common.exceptions import DbtRuntimeError
 from dbt_common.utils.encoding import DECIMALS
@@ -317,6 +317,8 @@ class SessionConnection:
         WeakKeyDictionary()
     )
     _capability_lock = threading.Lock()
+    _context_cancel_events: WeakKeyDictionary[Any, WeakSet[threading.Event]] = WeakKeyDictionary()
+    _context_cancel_lock = threading.Lock()
 
     def supports_openivm_capability(
         self, capability: str, discover: Callable[[], frozenset[str]]
@@ -342,9 +344,19 @@ class SessionConnection:
         builder = builder.appName(str(spark_config["name"])).enableHiveSupport()
         self._spark_session = builder.getOrCreate()
         self._analysis_error = analysis_error
+        with self._context_cancel_lock:
+            events = self._context_cancel_events.setdefault(
+                self._spark_session.sparkContext, WeakSet()
+            )
+            events.add(self._fail_fast_cancelled)
 
     def mark_fail_fast_cancelled(self) -> None:
-        self._fail_fast_cancelled.set()
+        with self._context_cancel_lock:
+            self._fail_fast_cancelled.set()
+            events = self._context_cancel_events.get(self._spark_session.sparkContext)
+            if events is not None:
+                for event in events:
+                    event.set()
 
     def require_not_cancelled(self) -> None:
         if self._fail_fast_cancelled.is_set():

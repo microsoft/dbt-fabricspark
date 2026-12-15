@@ -1064,6 +1064,35 @@ def test_invalidation_makes_waiting_and_later_callers_ensure_again():
     assert results == {"waiting": False, "later": False}
 
 
+def test_namespace_waiter_preserves_leader_cancellation():
+    cache = NamespaceCache()
+    joined = threading.Event()
+    errors = []
+
+    def ensure():
+        try:
+            with cache.ensure(ENSURE):
+                errors.append(None)
+        except Exception as exc:
+            errors.append(exc)
+
+    with pytest.raises(SessionCancelled, match="leader cancelled"):
+        with cache.ensure(ENSURE):
+            flight = cache._flights[("insights_raw", "dbo")]
+            wait = flight.done.wait
+            flight.done.wait = lambda: joined.set() or wait()
+            waiter = threading.Thread(target=ensure, daemon=True)
+            waiter.start()
+            assert joined.wait(5)
+            raise SessionCancelled("leader cancelled")
+
+    waiter.join(5)
+    assert not waiter.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], SessionCancelled)
+    assert errors[0].msg == "leader cancelled"
+
+
 def test_skipped_namespace_statement_returns_no_rows():
     cursor = mock.Mock()
     manager = _manager(cursor, policy=MessageRetryPolicy.disabled())

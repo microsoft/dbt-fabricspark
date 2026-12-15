@@ -21,6 +21,7 @@ from dbt.adapters.fabricspark.session import (
     _load_pyspark,
     _StreamStopWorker,
 )
+from dbt.adapters.fabricspark.session_retry import SessionCancelled
 from dbt.adapters.fabricspark.telemetry import adapter_span, capture_adapter_spans
 
 
@@ -338,6 +339,35 @@ def test_session_cancellation_is_shared_by_existing_and_new_cursors() -> None:
         connection.cursor().execute("select 1")
 
     spark_session.sql.assert_not_called()
+
+
+def test_cancel_all_jobs_marks_other_connections_on_the_same_context() -> None:
+    first, second, unrelated = MagicMock(), MagicMock(), MagicMock()
+    second.sparkContext = first.sparkContext
+    first.streams.active = ()
+    config = {"name": "dbt"}
+    session_type = MagicMock()
+    builder = session_type.builder.appName.return_value.enableHiveSupport.return_value
+    builder.getOrCreate.side_effect = (first, second, unrelated)
+    with patch(
+        "dbt.adapters.fabricspark.session._load_pyspark",
+        return_value=(session_type, FakeAnalysisException),
+    ):
+        cancelling = SessionConnection(spark_config=config)
+        interrupted = SessionConnection(spark_config=config)
+        independent = SessionConnection(spark_config=config)
+
+    def cancel_jobs():
+        states.append(
+            (interrupted._fail_fast_cancelled.is_set(), independent._fail_fast_cancelled.is_set())
+        )
+
+    states = []
+    first.sparkContext.cancelAllJobs.side_effect = cancel_jobs
+    SessionConnectionWrapper(cancelling).cancel()
+    assert states == [(True, False)]
+    with pytest.raises(SessionCancelled):
+        interrupted.require_not_cancelled()
 
 
 def test_session_statement_succeeds_when_span_export_and_logging_fail(capfd):

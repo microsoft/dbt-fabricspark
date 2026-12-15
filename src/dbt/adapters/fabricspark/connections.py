@@ -46,7 +46,7 @@ from dbt.adapters.fabricspark.livysession import (
 )
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.relation import FabricSparkRelation
-from dbt.adapters.fabricspark.session_retry import initial_catalog_lookup
+from dbt.adapters.fabricspark.session_retry import SessionCancelled, initial_catalog_lookup
 from dbt.adapters.fabricspark.telemetry import adapter_span, measure_adapter_phase
 from dbt.adapters.sql import SQLConnectionManager
 
@@ -609,7 +609,7 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     return
                 except Exception as e:
                     last_error = e
-                    if self.retries_disabled():
+                    if isinstance(e, SessionCancelled) or self.retries_disabled():
                         raise
 
                     message = str(e).lower()

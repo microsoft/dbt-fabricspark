@@ -209,6 +209,7 @@ def test_guarded_refresh_engine_and_malformed_proof_errors_never_replay():
         (DbtRuntimeError("hash mismatch"), None),
         (None, ["absent", "wrong_hash", "`analytics`.`dbo`.`mv_example`", None, None, None]),
         (None, ["absent", QUERY_HASH, "`dbo`.`mv_example`", None, None, None]),
+        (None, ["absent", QUERY_HASH, "`analytics`.`dbo`.`mv_example`", "table", None, None]),
         (
             None,
             ["refreshed", QUERY_HASH, "`other`.`dbo`.`mv_example`", "id", "r", "noop_fast_exit"],

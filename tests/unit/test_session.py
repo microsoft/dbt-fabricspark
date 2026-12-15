@@ -323,14 +323,34 @@ def test_session_cancellation_is_shared_by_existing_and_new_cursors() -> None:
 
     first_wrapper.cancel()
 
-    with pytest.raises(DbtRuntimeError, match="another dbt node failed"):
+    spans = []
+    with (
+        capture_adapter_spans(spans.append, {}),
+        pytest.raises(DbtRuntimeError, match="another dbt node failed"),
+    ):
         existing_cursor.execute("select 1")
+    assert [(span["operation"], span["status"]) for span in spans] == [
+        ("adapter.session_dispatch", "cancelled")
+    ]
     with pytest.raises(DbtRuntimeError, match="another dbt node failed"):
         second_wrapper.cursor().execute("select 1")
     with pytest.raises(DbtRuntimeError, match="another dbt node failed"):
         connection.cursor().execute("select 1")
 
     spark_session.sql.assert_not_called()
+
+
+def test_session_statement_succeeds_when_span_export_and_logging_fail(capfd):
+    spark_session = MagicMock()
+    cursor = _make_session_connection(spark_session).cursor()
+    emit = MagicMock(side_effect=ValueError("export failed"))
+    with (
+        capture_adapter_spans(emit, {}),
+        patch("dbt.adapters.fabricspark.telemetry._logger.exception", side_effect=OSError),
+    ):
+        cursor.execute("insert into target values (1)")
+    spark_session.sql.assert_called_once_with("insert into target values (1)")
+    assert "logging also failed" in capfd.readouterr().err
 
 
 def test_session_cursor_rechecks_cancellation_immediately_before_sql() -> None:

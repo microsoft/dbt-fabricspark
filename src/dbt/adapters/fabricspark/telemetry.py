@@ -2,11 +2,13 @@ import logging
 import os
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import wraps
 from typing import Any, Callable, Iterator, Mapping
+
+from dbt.adapters.fabricspark.session_retry import SessionCancelled
 
 _Capture = tuple[Callable[[dict[str, Any]], None], Mapping[str, Any], str]
 _capture: ContextVar[_Capture | None] = ContextVar("fabricspark_span_capture", default=None)
@@ -54,7 +56,7 @@ def _adapter_span(
     status = "success"
     try:
         yield
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SessionCancelled):
         status = "cancelled"
         raise
     except BaseException:
@@ -84,7 +86,11 @@ def _adapter_span(
         try:
             emit(record)
         except Exception:
-            _logger.exception("Could not export adapter span for %s", operation)
+            try:
+                _logger.exception("Could not export adapter span for %s", operation)
+            except Exception:
+                with suppress(OSError):
+                    os.write(2, b"Could not export adapter span; logging also failed.\n")
 
 
 def measure_adapter_phase(operation: str, *, work_class: str = "metadata"):

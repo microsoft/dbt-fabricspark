@@ -24,6 +24,7 @@ from dbt.adapters.fabricspark.credentials import (
     _validate_stream_stop_timeout_seconds,
 )
 from dbt.adapters.fabricspark.delta_receipt import DeltaReceipt, StaleCatalog, UnverifiedDeltaWrite
+from dbt.adapters.fabricspark.session_retry import SessionCancelled
 from dbt.adapters.fabricspark.telemetry import adapter_span, measure_adapter_phase
 
 if TYPE_CHECKING:
@@ -339,7 +340,7 @@ class SessionConnection:
 
     def require_not_cancelled(self) -> None:
         if self._fail_fast_cancelled.is_set():
-            raise DbtRuntimeError("Spark session was cancelled because another dbt node failed")
+            raise SessionCancelled("Spark session was cancelled because another dbt node failed")
 
     def wait_for_retry(self, delay: float) -> None:
         if self._fail_fast_cancelled.wait(delay):

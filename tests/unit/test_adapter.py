@@ -6,6 +6,7 @@ from agate import Row
 from dbt_common.exceptions import DbtRuntimeError
 
 import dbt.flags as flags
+from dbt.adapters.contracts.connection import ConnectionState
 from dbt.adapters.contracts.relation import RelationType
 from dbt.adapters.fabricspark import FabricSparkAdapter, FabricSparkRelation
 from dbt.adapters.fabricspark.session import SessionConnectionWrapper
@@ -45,8 +46,8 @@ class TestSparkAdapter(unittest.TestCase):
                 ) as describe,
                 mock.patch.object(
                     adapter.connections,
-                    "get_thread_connection",
-                    return_value=mock.Mock(handle=wrapper),
+                    "get_if_exists",
+                    return_value=mock.Mock(handle=wrapper, state=ConnectionState.OPEN),
                 ),
                 self.assertRaisesRegex(DbtRuntimeError, "temporary failure"),
             ):
@@ -68,13 +69,32 @@ class TestSparkAdapter(unittest.TestCase):
             ) as describe,
             mock.patch.object(
                 adapter.connections,
-                "get_thread_connection",
-                return_value=mock.Mock(handle=wrapper),
+                "get_if_exists",
+                return_value=mock.Mock(handle=wrapper, state=ConnectionState.OPEN),
             ),
             self.assertRaises(SessionCancelled),
         ):
             adapter.get_columns_in_relation(relation)
         describe.assert_called_once()
+
+    def test_column_lookup_backoff_does_not_open_lazy_session(self):
+        adapter = FabricSparkAdapter(self._get_target_session(self.project_cfg), self.mp_context)
+        relation = FabricSparkRelation.create(schema="test", identifier="target")
+        connection = mock.Mock(state=ConnectionState.INIT)
+        handle = mock.PropertyMock(side_effect=AssertionError("handle must remain lazy"))
+        type(connection).handle = handle
+        with (
+            mock.patch.object(
+                adapter, "execute_macro", side_effect=DbtRuntimeError("temporary failure")
+            ) as describe,
+            mock.patch.object(adapter.connections, "get_if_exists", return_value=connection),
+            mock.patch("time.sleep") as sleep,
+            self.assertRaisesRegex(DbtRuntimeError, "temporary failure"),
+        ):
+            adapter.get_columns_in_relation(relation)
+        self.assertEqual(describe.call_count, 2)
+        sleep.assert_called_once_with(2)
+        handle.assert_not_called()
 
     def test_cancelled_column_lookup_does_not_retry(self):
         adapter = FabricSparkAdapter(self._get_target_session(self.project_cfg), self.mp_context)

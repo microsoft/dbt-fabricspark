@@ -1118,6 +1118,7 @@ class FabricSparkAdapter(SQLAdapter):
         return pos
 
     def get_columns_in_relation(self, relation: BaseRelation) -> List[FabricSparkColumn]:
+        from dbt.adapters.contracts.connection import ConnectionState
         from dbt.adapters.fabricspark.session import SessionConnectionWrapper
 
         columns = []
@@ -1143,7 +1144,14 @@ class FabricSparkAdapter(SQLAdapter):
                     import time as _time
 
                     logger.debug(f"Retrying get_columns_in_relation for {relation}: {errmsg}")
-                    wrapper = self.connections.get_thread_connection().handle
+                    connection = (
+                        self.connections.get_if_exists() if self.is_session_method() else None
+                    )
+                    wrapper = (
+                        connection.handle
+                        if connection is not None and connection.state == ConnectionState.OPEN
+                        else None
+                    )
                     if isinstance(wrapper, SessionConnectionWrapper):
                         wrapper.handle.wait_for_retry(2)
                     else:

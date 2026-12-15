@@ -59,7 +59,7 @@ def _materialize(
     guard_table = agate.Table(
         [guard_row] if guard_row is not None else [],
         ["status", "query_hash", "target", "target_table_id", "refresh_id", "outcome", "reason"],
-        column_types=[agate.Text()] * 7,
+        column_types=[agate.Text(null_values=())] * 7,
     )
     rows = [] if stored_hash is None else [["query_hash", stored_hash]]
     adapter.execute.return_value = (None, agate.Table(rows, ["key", "value"]))
@@ -239,6 +239,9 @@ def test_guarded_refresh_engine_and_malformed_proof_errors_never_replay():
         (None, ["absent", QUERY_HASH, "`dbo`.`mv_example`", None, None, None, None]),
         (None, ["absent", QUERY_HASH, target, "table", None, None, None]),
         (None, ["absent", QUERY_HASH, target, None, None, None, "policy_full"]),
+        (None, ["refreshed", QUERY_HASH, target, "  ", "r", "noop_fast_exit", None]),
+        (None, ["refreshed", QUERY_HASH, target, "id", "  ", "noop_fast_exit", None]),
+        (None, ["refreshed", QUERY_HASH, target, "id", "r", "noop_fast_exit", "  "]),
         (
             None,
             [
@@ -392,7 +395,7 @@ DELTA_TABLE_ID = "79097174-f726-45b5-af69-134c6ba73333"
 
 
 def _eligibility_result(rows, columns=ELIGIBILITY_COLUMNS):
-    return agate.Table(rows, columns, column_types=[agate.Text()] * len(columns))
+    return agate.Table(rows, columns, column_types=[agate.Text(null_values=())] * len(columns))
 
 
 def test_guarded_refresh_retains_legacy_result_contracts():

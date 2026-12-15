@@ -225,7 +225,8 @@ class FabricSparkConnectionManager(SQLConnectionManager):
     def exception_handler(self, sql: str) -> Generator[None, None, None]:
         try:
             yield
-
+        except SessionCancelled:
+            raise
         except Exception as exc:
             logger.debug("Error while running:\n{}".format(sql))
             logger.debug(exc)

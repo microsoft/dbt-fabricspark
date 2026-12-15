@@ -8,6 +8,7 @@ from unittest import mock
 import pytest
 from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
 
+from dbt.adapters.fabricspark import FabricSparkAdapter
 from dbt.adapters.fabricspark.catalog_pressure import (
     CatalogBackpressure,
     NamespaceCache,
@@ -23,7 +24,8 @@ from dbt.adapters.fabricspark.delta_receipt import (
 )
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.session import SessionConnection, SessionConnectionWrapper
-from dbt.adapters.fabricspark.session_retry import initial_catalog_lookup
+from dbt.adapters.fabricspark.session_retry import SessionCancelled, initial_catalog_lookup
+from dbt.adapters.fabricspark.telemetry import capture_adapter_spans
 from dbt.graph.thread_pool import DbtThreadPool
 
 from .utils import profile_from_dict
@@ -635,6 +637,35 @@ def test_cancellation_during_probe_backoff_does_not_rerun(session):
         session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
     session.spark.sql.assert_called_once_with(TAGGED)
     session.verify.assert_called_once_with("first")
+
+
+def test_cancelled_query_hash_keeps_cancellation_across_manager_and_adapter(session):
+    session.handle.mark_fail_fast_cancelled()
+    spans = []
+    adapter = mock.Mock(spec=FabricSparkAdapter)
+    adapter.execute.side_effect = lambda sql, auto_begin, fetch: session.manager.add_query(
+        sql, auto_begin=auto_begin
+    )
+
+    with capture_adapter_spans(spans.append, {}), pytest.raises(SessionCancelled):
+        FabricSparkAdapter.get_materialized_view_query_hash(adapter, "target")
+
+    assert [(span["operation"], span["status"]) for span in spans] == [
+        ("adapter.session_dispatch", "cancelled"),
+        ("adapter.query_hash", "cancelled"),
+    ]
+    session.spark.sql.assert_not_called()
+
+
+def test_statement_retry_opt_out_skips_tagged_replacement_recovery(session):
+    session.manager.get_thread_connection().credentials.session_statement_retries = False
+    failure = _spark_failure(POST_COMMIT, "post-commit timed out")
+    with pytest.raises(DbtRuntimeError, match="post-commit timed out") as raised:
+        _run(session, [failure, AssertionError("replacement was replayed")])
+    assert raised.value.__context__ is failure
+    assert session.sql == [TAGGED]
+    session.verify.assert_not_called()
+    session.sleep.assert_not_called()
 
 
 def test_ineligible_error_is_raised_without_probing(session):

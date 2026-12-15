@@ -42,6 +42,7 @@ from dbt.adapters.fabricspark import (
     onelake,
 )
 from dbt.adapters.fabricspark.relation import FabricSparkRelation
+from dbt.adapters.fabricspark.session_retry import SessionCancelled
 from dbt.adapters.fabricspark.telemetry import adapter_span, measure_adapter_phase
 from dbt.adapters.sql import SQLAdapter
 
@@ -1087,6 +1088,8 @@ class FabricSparkAdapter(SQLAdapter):
                 )
                 columns = self.parse_describe_extended(relation, rows)
                 break
+            except SessionCancelled:
+                raise
             except DbtRuntimeError as e:
                 # spark would throw error when table doesn't exist, where other
                 # CDW would just return and empty list, normalizing the behavior here

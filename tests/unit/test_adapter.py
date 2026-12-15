@@ -8,6 +8,7 @@ from dbt_common.exceptions import DbtRuntimeError
 import dbt.flags as flags
 from dbt.adapters.contracts.relation import RelationType
 from dbt.adapters.fabricspark import FabricSparkAdapter, FabricSparkRelation
+from dbt.adapters.fabricspark.session_retry import SessionCancelled
 
 from .utils import config_from_parts_or_dicts
 
@@ -45,6 +46,20 @@ class TestSparkAdapter(unittest.TestCase):
             ):
                 adapter.get_columns_in_relation(relation)
             self.assertEqual(describe.call_count, attempts)
+
+    def test_cancelled_column_lookup_does_not_retry(self):
+        adapter = FabricSparkAdapter(self._get_target_session(self.project_cfg), self.mp_context)
+        relation = FabricSparkRelation.create(schema="test", identifier="target")
+        cancelled = SessionCancelled("session cancelled")
+        with (
+            mock.patch.object(adapter, "execute_macro", side_effect=cancelled) as describe,
+            mock.patch("time.sleep") as sleep,
+            self.assertRaises(SessionCancelled) as raised,
+        ):
+            adapter.get_columns_in_relation(relation)
+        self.assertIs(raised.exception, cancelled)
+        describe.assert_called_once()
+        sleep.assert_not_called()
 
     def _get_target_livy(self, project):
         return config_from_parts_or_dicts(

@@ -243,6 +243,8 @@ class FabricSparkAdapter(SQLAdapter):
     def supports_guarded_materialized_view_refresh(self) -> bool:
         from dbt.adapters.fabricspark.session import SessionConnectionWrapper
 
+        if not self.is_session_method():
+            return False
         wrapper = self.connections.get_thread_connection().handle
         if not isinstance(wrapper, SessionConnectionWrapper):
             return False
@@ -424,6 +426,8 @@ class FabricSparkAdapter(SQLAdapter):
     def supports_guarded_materialized_view_eligibility(self) -> bool:
         from dbt.adapters.fabricspark.session import SessionConnectionWrapper
 
+        if not self.is_session_method():
+            return False
         wrapper = self.connections.get_thread_connection().handle
         if not isinstance(wrapper, SessionConnectionWrapper):
             return False
@@ -435,6 +439,8 @@ class FabricSparkAdapter(SQLAdapter):
     def supports_guarded_materialized_view_refresh_table_id(self) -> bool:
         from dbt.adapters.fabricspark.session import SessionConnectionWrapper
 
+        if not self.is_session_method():
+            return False
         wrapper = self.connections.get_thread_connection().handle
         if not isinstance(wrapper, SessionConnectionWrapper):
             return False

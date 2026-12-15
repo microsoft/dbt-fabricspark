@@ -25,7 +25,6 @@ def _materialize(
     policy="rebuild",
     exists=True,
     guarded=False,
-    supported=True,
     guard_row=None,
     guard_error=None,
     rendered_relation="`analytics`.`dbo`.`mv_example`",
@@ -47,7 +46,18 @@ def _materialize(
     adapter.run_guarded_materialized_view_refresh.side_effect = (
         lambda caller: FabricSparkAdapter.run_guarded_materialized_view_refresh(adapter, caller)
     )
-    adapter.supports_guarded_materialized_view_refresh.return_value = supported
+    adapter.connections = MagicMock()
+    adapter.is_session_method.return_value = True
+    wrapper = MagicMock(spec=SessionConnectionWrapper)
+    wrapper.handle = MagicMock()
+    wrapper.handle.supports_openivm_capability.side_effect = lambda token, discover: (
+        token in discover()
+    )
+    adapter.connections.get_thread_connection.return_value.handle = wrapper
+    adapter.supports_guarded_materialized_view_refresh.side_effect = lambda: (
+        FabricSparkAdapter.supports_guarded_materialized_view_refresh(adapter)
+    )
+    adapter._discover_openivm_capabilities.return_value = frozenset({"ensure_refresh_v2"})
     adapter.guarded_materialized_view_target.side_effect = (
         lambda sql: FabricSparkAdapter.guarded_materialized_view_target(adapter, sql)
     )
@@ -120,10 +130,11 @@ def _materialize(
         .split("{% materialization materialized_view, adapter='fabricspark' %}", 1)[1]
         .split("{% endmaterialization %}", 1)[0]
     )
+    env = {"DBT_FABRICSPARK_GUARDED_REFRESH": "1"} if guarded else {}
     context = {
         "adapter": adapter,
         "config": config,
-        "env_var": lambda *args: "1" if guarded else "0",
+        "env_var": env.get,
         "model": {"language": "sql"},
         "flags": SimpleNamespace(FULL_REFRESH=False),
         "should_full_refresh": lambda: False,
@@ -150,25 +161,37 @@ def _materialize(
 
 
 @pytest.mark.parametrize(
-    ("advertised", "supported"),
+    ("guarded", "advertised", "use_guarded"),
     [
-        ("<undefined>", False),
-        ("ensure_refresh_v1", False),
-        ("ensure_refresh_v20", False),
-        ("other, ensure_refresh_v2", True),
+        (False, "ensure_refresh_v2", False),
+        (True, "<undefined>", False),
+        (True, "ensure_refresh_v1", False),
+        (True, "ensure_refresh_v20", False),
+        (True, "other, ensure_refresh_v2", True),
     ],
 )
-def test_probe_matches_exact_guarded_refresh_capability(advertised, supported):
-    adapter = MagicMock(spec=FabricSparkAdapter)
-    adapter.execute.return_value = (
-        None,
-        agate.Table([["spark.openivm.capabilities", advertised]], ["key", "value"]),
+def test_guarded_refresh_requires_explicit_opt_in_and_exact_capability(
+    guarded, advertised, use_guarded
+):
+    target = "`analytics`.`dbo`.`mv_example`"
+    adapter, _, statements, run = _materialize(
+        guarded=guarded,
+        policy="fail",
+        guard_row=["refreshed", QUERY_HASH, target, "table", "refresh", "noop_fast_exit", None],
     )
-    capabilities = FabricSparkAdapter._discover_openivm_capabilities(adapter)
-    assert ("ensure_refresh_v2" in capabilities) is supported
-    adapter.execute.assert_called_once_with(
-        "SET spark.openivm.capabilities", auto_begin=False, fetch=True
+    properties = adapter.execute.return_value
+    adapter.execute.side_effect = lambda sql, **kwargs: (
+        (None, agate.Table([["spark.openivm.capabilities", advertised]], ["key", "value"]))
+        if sql == "SET spark.openivm.capabilities"
+        else properties
     )
+    adapter._discover_openivm_capabilities.side_effect = lambda: (
+        FabricSparkAdapter._discover_openivm_capabilities(adapter)
+    )
+    run()
+    assert len(statements) == 1
+    assert ("EXPECT QUERY HASH" in statements[0]) is use_guarded
+    assert adapter._discover_openivm_capabilities.call_count == int(guarded)
 
 
 @pytest.mark.parametrize(
@@ -274,9 +297,8 @@ def test_guarded_refresh_engine_and_malformed_proof_errors_never_replay():
         adapter.get_materialized_view_query_hash.assert_not_called()
 
 
-@pytest.mark.parametrize(("policy", "supported"), [("fail", False), ("rebuild", True)])
-def test_guarded_refresh_keeps_legacy_for_older_jar_or_explicit_rebuild(policy, supported):
-    _, _, statements, run = _materialize(guarded=True, policy=policy, supported=supported)
+def test_guarded_refresh_keeps_legacy_for_explicit_rebuild():
+    _, _, statements, run = _materialize(guarded=True, policy="rebuild")
     run()
     assert statements == ["REFRESH MATERIALIZED VIEW `analytics`.`dbo`.`mv_example`"]
 
@@ -460,6 +482,7 @@ def test_eligibility_capability_probe_rejects_malformed_results(result):
 
 def test_eligibility_capability_is_only_available_to_session_connections():
     adapter = MagicMock(spec=FabricSparkAdapter)
+    adapter.is_session_method.return_value = True
     adapter.connections = MagicMock()
     adapter.connections.get_thread_connection.return_value.handle = object()
     assert not FabricSparkAdapter.supports_guarded_materialized_view_eligibility(adapter)
@@ -499,6 +522,7 @@ def test_table_id_capability_requires_its_own_exact_token(advertised, supported)
 
 def test_table_id_capability_is_only_available_to_session_connections():
     adapter = MagicMock(spec=FabricSparkAdapter)
+    adapter.is_session_method.return_value = True
     adapter.connections = MagicMock()
     adapter.connections.get_thread_connection.return_value.handle = object()
     assert not FabricSparkAdapter.supports_guarded_materialized_view_refresh_table_id(adapter)
@@ -511,6 +535,22 @@ def test_table_id_capability_is_only_available_to_session_connections():
     wrapper.handle.supports_openivm_capability.assert_called_once_with(
         "ensure_refresh_table_id_v1", adapter._discover_openivm_capabilities
     )
+
+
+@pytest.mark.parametrize(
+    "supports",
+    [
+        FabricSparkAdapter.supports_guarded_materialized_view_refresh,
+        FabricSparkAdapter.supports_guarded_materialized_view_eligibility,
+        FabricSparkAdapter.supports_guarded_materialized_view_refresh_table_id,
+    ],
+)
+def test_livy_openivm_capability_probe_does_not_access_connection(supports):
+    adapter = MagicMock(spec=FabricSparkAdapter)
+    adapter.is_session_method.return_value = False
+    adapter.connections = MagicMock()
+    assert supports(adapter) is False
+    adapter.connections.get_thread_connection.assert_not_called()
 
 
 @pytest.mark.parametrize(

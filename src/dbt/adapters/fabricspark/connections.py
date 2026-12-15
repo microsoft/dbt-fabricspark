@@ -694,10 +694,10 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                             args=[],
                         )
                     )
-                    with adapter_span("adapter.retry_wait", work_class="wait"):
-                        if is_session:
-                            cursor.handle.wait_for_retry(delay)
-                        else:
+                    if is_session:
+                        cursor.handle.wait_for_retry(delay)
+                    else:
+                        with adapter_span("adapter.retry_wait", work_class="wait"):
                             time.sleep(delay)
                     attempt += 1
             raise last_error

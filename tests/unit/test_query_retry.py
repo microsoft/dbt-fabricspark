@@ -627,15 +627,19 @@ def test_unreadable_history_fails_after_bounded_jittered_probes(session):
 
 
 def test_cancellation_during_probe_backoff_does_not_rerun(session):
+    spans = []
     session.verify.side_effect = OSError("history timed out")
     session.spark.sql.side_effect = [_spark_failure(POST_COMMIT)]
     session.handle._fail_fast_cancelled.wait = mock.Mock(
         side_effect=lambda _: session.handle._fail_fast_cancelled.set() or True
     )
-    with pytest.raises(DbtRuntimeError, match="cancelled"):
+    with capture_adapter_spans(spans.append, {}), pytest.raises(SessionCancelled):
         session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
     session.spark.sql.assert_called_once_with(TAGGED)
     session.verify.assert_called_once_with("first")
+    assert [span["status"] for span in spans if span["operation"] == "adapter.retry_wait"] == [
+        "cancelled"
+    ]
 
 
 def test_session_cancellation_interrupts_statement_backoff(session):

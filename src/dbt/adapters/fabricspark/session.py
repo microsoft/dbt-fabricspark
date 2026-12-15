@@ -363,8 +363,9 @@ class SessionConnection:
             raise SessionCancelled("Spark session was cancelled because another dbt node failed")
 
     def wait_for_retry(self, delay: float) -> None:
-        if self._fail_fast_cancelled.wait(delay):
-            self.require_not_cancelled()
+        with adapter_span("adapter.retry_wait", work_class="wait"):
+            if self._fail_fast_cancelled.wait(delay):
+                self.require_not_cancelled()
 
     def cursor(self) -> SessionCursor:
         return SessionCursor(self)

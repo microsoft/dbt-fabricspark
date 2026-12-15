@@ -813,6 +813,8 @@ class FabricSparkAdapter(SQLAdapter):
             table_results = self.execute_macro(
                 DESCRIBE_TABLE_EXTENDED_MACRO_NAME, kwargs={"table_name": table_name}
             )
+        except SessionCancelled:
+            raise
         except DbtRuntimeError as e:
             logger.debug(f"Error while retrieving information about {table_name}: {e.msg}")
             table_results = AttrDict()
@@ -971,6 +973,8 @@ class FabricSparkAdapter(SQLAdapter):
                     relation_info_func=self._get_relation_information,
                     schema_relation=schema_relation,
                 )
+            except SessionCancelled:
+                raise
             except DbtRuntimeError as e:
                 errmsg = getattr(e, "msg", "")
                 if (
@@ -993,6 +997,8 @@ class FabricSparkAdapter(SQLAdapter):
                 relation_info_func=self._get_relation_information,
                 schema_relation=schema_relation,
             )
+        except SessionCancelled:
+            raise
         except DbtRuntimeError as e:
             errmsg = getattr(e, "msg", "")
             if (
@@ -1014,6 +1020,8 @@ class FabricSparkAdapter(SQLAdapter):
                         relation_info_func=self._get_relation_information_using_describe,
                         schema_relation=schema_relation,
                     )
+                except SessionCancelled:
+                    raise
                 except DbtRuntimeError as e:
                     description = "Error while retrieving information about"
                     logger.debug(f"{description} {schema_relation}: {e.msg}")

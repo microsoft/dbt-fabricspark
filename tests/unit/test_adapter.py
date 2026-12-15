@@ -61,6 +61,27 @@ class TestSparkAdapter(unittest.TestCase):
         describe.assert_called_once()
         sleep.assert_not_called()
 
+    def test_cancelled_relation_catalog_queries_propagate(self):
+        adapter = FabricSparkAdapter(self._get_target_session(self.project_cfg), self.mp_context)
+        relation = FabricSparkRelation.create(schema="test")
+        cancelled = SessionCancelled("session cancelled")
+        for prefix, macro_failure in (
+            ("test_", cancelled),
+            (None, cancelled),
+            (None, DbtRuntimeError("SHOW TABLE EXTENDED is not supported for v2 tables")),
+        ):
+            with (
+                self.subTest(prefix=prefix, iceberg=macro_failure is not cancelled),
+                mock.patch.object(adapter.Relation, "_identifier_prefix", prefix),
+                mock.patch.object(adapter, "execute", side_effect=cancelled),
+                mock.patch.object(
+                    adapter, "execute_macro", side_effect=[macro_failure, cancelled]
+                ),
+                self.assertRaises(SessionCancelled) as raised,
+            ):
+                adapter.list_relations_without_caching(relation)
+            self.assertIs(raised.exception, cancelled)
+
     def _get_target_livy(self, project):
         return config_from_parts_or_dicts(
             project,

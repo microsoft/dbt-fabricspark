@@ -10,7 +10,7 @@ on:
         default: false
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.offline && '-offline' || '' }}
+  group: ci-${{ github.workflow }}-${{ inputs.offline && 'offline' || 'live' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:

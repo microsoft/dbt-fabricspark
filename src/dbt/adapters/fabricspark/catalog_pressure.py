@@ -14,6 +14,7 @@ from dbt.adapters.fabricspark._sql_utils import (
     _quoted_end,
     strip_block_comments,
 )
+from dbt.adapters.fabricspark.session_retry import SessionCancelled
 
 logger = AdapterLogger("Microsoft Fabric-Spark")
 
@@ -94,7 +95,11 @@ class NamespaceCache:
         self._disabled = False
 
     @contextmanager
-    def ensure(self, sql: str) -> Iterator[bool]:
+    def ensure(
+        self, sql: str, check_cancelled: Callable[[], None] | None = None
+    ) -> Iterator[bool]:
+        if check_cancelled is not None:
+            check_cancelled()
         key = namespace_key(sql)
         if key is None or self._disabled:
             yield False
@@ -108,16 +113,25 @@ class NamespaceCache:
                 flight = self._flights[key] = _Flight(self._generation)
         if known:
             logger.debug(f"Namespace already ensured in this invocation: {name}")
+            if check_cancelled is not None:
+                check_cancelled()
             yield True
             return
         assert flight is not None
         if not leader:
-            flight.done.wait()
+            if check_cancelled is None:
+                flight.done.wait()
+            else:
+                while not flight.done.wait(0.1):
+                    check_cancelled()
+                check_cancelled()
             with self._lock:
                 current = flight.generation == self._generation and not self._disabled
             if not current:
                 yield False
                 return
+            if isinstance(flight.error, SessionCancelled):
+                raise SessionCancelled(flight.error.msg) from flight.error
             if flight.error is not None:
                 raise DbtRuntimeError(
                     f"Concurrent ensure of namespace {name} failed: {flight.error}"
@@ -184,12 +198,18 @@ class CatalogBackpressure:
             return self._limit
 
     @contextmanager
-    def permit(self) -> Iterator[None]:
+    def permit(self, check_cancelled: Callable[[], None] | None = None) -> Iterator[None]:
         with self._condition:
             self._waiting += 1
             try:
                 while self._running >= self._restore():
-                    self._condition.wait(self._until_restore())
+                    timeout = self._until_restore()
+                    if check_cancelled is not None:
+                        check_cancelled()
+                        timeout = 0.1 if timeout is None else min(timeout, 0.1)
+                    self._condition.wait(timeout)
+                if check_cancelled is not None:
+                    check_cancelled()
             finally:
                 self._waiting -= 1
             self._running += 1

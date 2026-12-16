@@ -46,7 +46,7 @@ from dbt.adapters.fabricspark.livysession import (
 )
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.relation import FabricSparkRelation
-from dbt.adapters.fabricspark.session_retry import initial_catalog_lookup
+from dbt.adapters.fabricspark.session_retry import SessionCancelled, initial_catalog_lookup
 from dbt.adapters.sql import SQLConnectionManager
 
 logger = AdapterLogger("Microsoft Fabric-Spark")
@@ -224,7 +224,8 @@ class FabricSparkConnectionManager(SQLConnectionManager):
     def exception_handler(self, sql: str) -> Generator[None, None, None]:
         try:
             yield
-
+        except SessionCancelled:
+            raise
         except Exception as exc:
             logger.debug("Error while running:\n{}".format(sql))
             logger.debug(exc)
@@ -422,6 +423,17 @@ class FabricSparkConnectionManager(SQLConnectionManager):
             for connection in self.thread_connections.values():
                 if connection.credentials is creds and connection.state == ConnectionState.OPEN:
                     self.close(connection)
+        elif creds.method == FabricSparkConnectionMethod.SESSION:
+            from dbt.adapters.fabricspark.session import SessionConnectionWrapper
+
+            for connection in self.thread_connections.values():
+                if connection.credentials is creds and connection.state == ConnectionState.OPEN:
+                    wrapper = connection.handle
+                    if (
+                        isinstance(wrapper, SessionConnectionWrapper)
+                        and wrapper.handle.is_cancelled
+                    ):
+                        self.close(connection)
 
         with self._manager_lock:
             managers = [
@@ -590,7 +602,7 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                 sql, receipt = DeltaReceipt.prepare(cursor.handle._spark_session, sql)
 
             def submit(statement: str, statement_bindings: Optional[Any]) -> bool:
-                with backpressure.permit() if backpressure else nullcontext():
+                with backpressure.permit(check_cancelled) if backpressure else nullcontext():
                     if deadline is not None and time.monotonic() > deadline:
                         return False
                     cursor.execute(statement, statement_bindings)
@@ -605,7 +617,7 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     return
                 except Exception as e:
                     last_error = e
-                    if self.retries_disabled():
+                    if isinstance(e, SessionCancelled) or self.retries_disabled():
                         raise
 
                     message = str(e).lower()
@@ -651,6 +663,8 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     pre_write_budget = pre_write and not is_retry_all_fallback
                     if pre_write_budget and backpressure:
                         backpressure.signal()
+                    if not getattr(connection.credentials, "session_statement_retries", True):
+                        raise
                     if pre_write_budget and retry_policy.pre_write_enabled:
                         attempt_limit = retry_policy.pre_write_max_attempts
                         backoff = retry_policy.jittered_delay_for_attempt
@@ -687,7 +701,10 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                             args=[],
                         )
                     )
-                    time.sleep(delay)
+                    if is_session:
+                        cursor.handle.wait_for_retry(delay)
+                    else:
+                        time.sleep(delay)
                     attempt += 1
             raise last_error
 
@@ -715,7 +732,14 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     MessageRetryPolicy.disabled(),
                 )
                 cached = namespaces is not None and not bindings
-                with namespaces.ensure(sql) if cached else nullcontext(False) as known:
+                check_cancelled = (
+                    cursor.handle.require_not_cancelled
+                    if connection.credentials.method == FabricSparkConnectionMethod.SESSION
+                    else None
+                )
+                with (
+                    namespaces.ensure(sql, check_cancelled) if cached else nullcontext(False)
+                ) as known:
                     if known:
                         cursor = _EmptyResult()
                     else:

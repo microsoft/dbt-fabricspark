@@ -60,7 +60,7 @@ uv run pytest tests/unit/test_imds_relay.py -vv
 ```
 
 The router and bridge are adapted from
-[openivm/ivm-bench](https://github.com/openivm/ivm-bench/tree/935e5f3d189c1a87fb409888cc357f676803581d)
+upstream revision `935e5f3d189c1a87fb409888cc357f676803581d`
 under the MIT License.
 
 ---

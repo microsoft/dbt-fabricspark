@@ -12,6 +12,7 @@ import uuid
 from contextlib import contextmanager
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, Tuple, Union
+from weakref import WeakKeyDictionary, WeakSet
 
 from dbt_common.exceptions import DbtRuntimeError
 from dbt_common.utils.encoding import DECIMALS
@@ -23,6 +24,7 @@ from dbt.adapters.fabricspark.credentials import (
     _validate_stream_stop_timeout_seconds,
 )
 from dbt.adapters.fabricspark.delta_receipt import DeltaReceipt, StaleCatalog, UnverifiedDeltaWrite
+from dbt.adapters.fabricspark.session_retry import SessionCancelled
 
 if TYPE_CHECKING:
     from pyspark.sql import DataFrame, Row
@@ -186,6 +188,17 @@ class SessionCursor:
 
     @contextmanager
     def _job_group(self) -> Iterator[None]:
+        try:
+            with self._spark_job_group():
+                yield
+        except SessionCancelled:
+            raise
+        except Exception:
+            self._connection.require_not_cancelled()
+            raise
+
+    @contextmanager
+    def _spark_job_group(self) -> Iterator[None]:
         self._connection.require_not_cancelled()
         if self._job_group_id is None or self._job_description is None:
             yield
@@ -285,6 +298,9 @@ class SessionCursor:
 
 
 class SessionConnection:
+    _context_cancel_events: WeakKeyDictionary[Any, WeakSet[threading.Event]] = WeakKeyDictionary()
+    _context_cancel_lock = threading.Lock()
+
     def __init__(self, *, spark_config: dict[str, Any]) -> None:
         self._fail_fast_cancelled = threading.Event()
         spark_session_type, analysis_error = _load_pyspark()
@@ -294,13 +310,27 @@ class SessionConnection:
         builder = builder.appName(str(spark_config["name"])).enableHiveSupport()
         self._spark_session = builder.getOrCreate()
         self._analysis_error = analysis_error
+        with self._context_cancel_lock:
+            events = self._context_cancel_events.setdefault(
+                self._spark_session.sparkContext, WeakSet()
+            )
+            events.add(self._fail_fast_cancelled)
 
     def mark_fail_fast_cancelled(self) -> None:
-        self._fail_fast_cancelled.set()
+        with self._context_cancel_lock:
+            self._fail_fast_cancelled.set()
+            events = self._context_cancel_events.get(self._spark_session.sparkContext)
+            if events is not None:
+                for event in events:
+                    event.set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._fail_fast_cancelled.is_set()
 
     def require_not_cancelled(self) -> None:
-        if self._fail_fast_cancelled.is_set():
-            raise DbtRuntimeError("Spark session was cancelled because another dbt node failed")
+        if self.is_cancelled:
+            raise SessionCancelled("Spark session was cancelled because another dbt node failed")
 
     def wait_for_retry(self, delay: float) -> None:
         if self._fail_fast_cancelled.wait(delay):

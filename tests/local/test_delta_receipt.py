@@ -92,11 +92,11 @@ def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, tmp
     previous = state.catalog().getTableRawMetadata(ident)
     manager, handle = _session_manager()
     handle._spark_session = spark
-    sleeps = []
-    clock = mock.Mock(wraps=time, sleep=sleeps.append)
-    monkeypatch.setattr("dbt.adapters.fabricspark.connections.time", clock)
-    monkeypatch.setattr(handle, "wait_for_retry", lambda _: None)
     submitted, probes = [], []
+    waits = []
+    monkeypatch.setattr(
+        handle, "wait_for_retry", lambda delay: waits.append((len(submitted), delay))
+    )
     extra = {
         "fabric_adaptive": "delta.targetFileSize.adaptive",
         "different_adaptive_value": "delta.targetFileSize.adaptive",
@@ -167,7 +167,7 @@ def test_partitioned_replace_after_two_analysis_failures(spark, monkeypatch, tmp
         with pytest.raises(DbtRuntimeError, match=error):
             manager.add_query(sql, auto_begin=False)
 
-    assert sleeps == [30, 60]
+    assert [(attempt, delay) for attempt, delay in waits if attempt < 3] == [(1, 30), (2, 60)]
     assert len(submitted) == submissions and len(set(submitted[:3])) == 1
     assert len(set(submitted)) == submissions - 2
     history = execute(f"DESCRIBE HISTORY {target}").collect()

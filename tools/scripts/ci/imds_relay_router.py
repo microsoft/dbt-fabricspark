@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Raki
 #
-# Ported from openivm/ivm-bench@935e5f3d189c1a87fb409888cc357f676803581d
+# Ported from upstream revision 935e5f3d189c1a87fb409888cc357f676803581d
 # (src/containers/imds-router/imds_relay_router.py) under the MIT License:
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy

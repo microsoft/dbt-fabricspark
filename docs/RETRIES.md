@@ -16,9 +16,29 @@ job_retry_max_wait_seconds: 300
 
 Patterns are case-sensitive plain substrings unless prefixed with `re:`. Total
 attempts include the original execution. Matching failures use capped
-exponential backoff; non-matching failures return immediately without retrying.
+exponential backoff. A non-matching failure skips this policy but may still
+qualify for built-in transient-error retries or the configured `retry_all` fallback.
 Use narrow patterns because replaying a non-idempotent SQL statement or API
 operation can produce duplicate effects.
+
+## Disabling statement replay in session mode
+
+To surface a failed SQL execution without resubmitting it, set this on the
+active output in `profiles.yml`:
+
+```yaml
+method: session
+session_statement_retries: false
+```
+
+This applies to every dbt worker, including column lookups, pre-write catalog
+failures, and tagged Delta replacements. The default is `true`. Connection
+retries and polling an already submitted operation are unchanged.
+This also skips Delta history verification for tagged replacements. A replacement
+may report an error even if it committed; check the target table's Delta history
+before retrying manually.
+
+`enable_job_retry: false` alone does not disable built-in transient-error retries.
 
 ## Catalog failures before a write
 

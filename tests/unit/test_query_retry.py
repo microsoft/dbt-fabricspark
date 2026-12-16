@@ -1,12 +1,14 @@
 import threading
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from multiprocessing import get_context
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
 
+from dbt.adapters.contracts.connection import ConnectionState
 from dbt.adapters.fabricspark.catalog_pressure import (
     CatalogBackpressure,
     NamespaceCache,
@@ -22,7 +24,10 @@ from dbt.adapters.fabricspark.delta_receipt import (
 )
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.session import SessionConnection, SessionConnectionWrapper
-from dbt.adapters.fabricspark.session_retry import initial_catalog_lookup
+from dbt.adapters.fabricspark.session_retry import SessionCancelled, initial_catalog_lookup
+from dbt.graph.thread_pool import DbtThreadPool
+
+from .utils import profile_from_dict
 
 CATALOG_SERVER_BUSY = """
 com.azure.storage.blob.models.BlobStorageException: Status code 503
@@ -61,6 +66,48 @@ def _manager(cursor, *, policy=None, connect_retries=1, retry_all=False):
     connection.handle.cursor.return_value = cursor
     manager.get_thread_connection = mock.Mock(return_value=connection)
     return manager
+
+
+@pytest.mark.parametrize(
+    ("settings", "attempts"),
+    [
+        ({}, 2),
+        ({"session_statement_retries": False}, 1),
+        ({"session_statement_retries": False, "job_retry_on_messages": ["temporary"]}, 1),
+    ],
+)
+@pytest.mark.parametrize("sql", ["select 1", "create schema if not exists test"])
+def test_session_statement_retries_on_dbt_worker(settings, attempts, sql):
+    output = {
+        "type": "fabricspark",
+        "method": "session",
+        "threads": 1,
+        "spark_config": {"name": "test"},
+        "connect_retries": 0,
+        **settings,
+    }
+    profile = profile_from_dict({"target": "test", "outputs": {"test": output}}, "test")
+    manager = FabricSparkConnectionManager(profile, get_context("spawn"))
+    cursor = mock.Mock()
+    cursor.execute.side_effect = [RuntimeError("temporary synthetic failure"), None]
+
+    def execute():
+        connection = manager.set_connection_name("worker")
+        connection.handle = mock.Mock()
+        connection.handle.cursor.return_value = cursor
+        manager.add_query(sql, auto_begin=False)
+
+    with (
+        manager.no_retry(),
+        DbtThreadPool(1) as pool,
+    ):
+        if attempts == 1:
+            with pytest.raises(DbtRuntimeError, match="temporary synthetic failure"):
+                pool.apply(execute)
+        else:
+            pool.apply(execute)
+    assert cursor.execute.call_args_list == [mock.call(sql, None)] * attempts
+    assert cursor.handle.wait_for_retry.call_count == attempts - 1
 
 
 def test_retries_only_the_failed_query() -> None:
@@ -438,12 +485,12 @@ def test_unprepared_marked_replacement_is_not_replayed(parse_failure):
     spark.sql.side_effect = [_spark_failure(POST_COMMIT), AssertionError("write was replayed")]
     with (
         mock.patch.object(DeltaReceipt, "_parse", return_value=None, side_effect=parse_failure),
-        mock.patch("dbt.adapters.fabricspark.connections.time.sleep") as sleep,
+        mock.patch.object(handle, "wait_for_retry") as wait,
         pytest.raises(DbtRuntimeError, match="not tagged.*not run again"),
     ):
         manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
     spark.sql.assert_called_once_with(CTAS.format(option=""))
-    sleep.assert_not_called()
+    wait.assert_not_called()
 
 
 def test_catalog_revision_is_not_a_wildcard_for_user_properties():
@@ -482,6 +529,49 @@ def _session_manager():
     return manager, handle
 
 
+def test_invocation_cleanup_retires_only_cancelled_open_session_connections():
+    manager, handle = _session_manager()
+    cancelled = manager.get_thread_connection()
+    cancelled.state = ConnectionState.OPEN
+    active_manager, active_handle = _session_manager()
+    active = active_manager.get_thread_connection()
+    active.credentials = cancelled.credentials
+    active.state = ConnectionState.OPEN
+    lazy = mock.Mock(credentials=cancelled.credentials, state=ConnectionState.INIT)
+    manager.profile = SimpleNamespace(credentials=cancelled.credentials)
+    manager._hc_pool = None
+    manager._credentials_key = id(cancelled.credentials)
+    manager.thread_connections = {0: cancelled, 1: active, 2: lazy}
+    handle.mark_fail_fast_cancelled()
+
+    manager.cleanup_all()
+
+    assert cancelled.state == ConnectionState.CLOSED
+    assert active.state == ConnectionState.OPEN and not active_handle.is_cancelled
+    assert lazy.state == ConnectionState.INIT
+
+
+def test_catalog_permit_wait_rechecks_session_cancellation():
+    manager, handle = _session_manager()
+    manager._backpressure = limiter = CatalogBackpressure(1, 1, 60)
+
+    def cancel_while_waiting(timeout=None):
+        assert timeout is not None and 0 < timeout <= 0.1
+        if wait.call_count > 1:
+            pytest.fail("waited again after cancellation")
+        handle.mark_fail_fast_cancelled()
+
+    with limiter.permit():
+        with (
+            mock.patch.object(
+                limiter._condition, "wait", side_effect=cancel_while_waiting
+            ) as wait,
+            pytest.raises(SessionCancelled),
+        ):
+            manager.add_query("select 1", auto_begin=False)
+    handle._spark_session.sql.assert_not_called()
+
+
 @pytest.fixture
 def session(monkeypatch):
     manager, handle = _session_manager()
@@ -497,13 +587,12 @@ def session(monkeypatch):
 
 def _run(session, failures):
     session.spark.sql.side_effect = failures
-    with mock.patch("dbt.adapters.fabricspark.connections.time.sleep") as sleep:
-        with mock.patch.object(session.handle, "wait_for_retry") as wait:
-            try:
-                session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
-            finally:
-                session.sleep, session.wait = sleep, wait
-                session.sql = [call.args[0] for call in session.spark.sql.call_args_list]
+    with mock.patch.object(session.handle, "wait_for_retry") as wait:
+        try:
+            session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
+        finally:
+            session.wait = wait
+            session.sql = [call.args[0] for call in session.spark.sql.call_args_list]
 
 
 INCIDENT = [
@@ -520,7 +609,7 @@ def test_incident_with_converged_catalog_is_not_run_again(session):
     session.verify.return_value = 7
     _run(session, INCIDENT + [AssertionError("not run again")])
     assert session.sql == [TAGGED] * 3
-    assert session.sleep.call_args_list == [mock.call(30.0), mock.call(60.0)]
+    assert session.wait.call_args_list == [mock.call(30.0), mock.call(60.0)]
     session.verify.assert_called_once_with("first")
 
 
@@ -557,7 +646,7 @@ def test_uncommitted_write_uses_the_configured_retry(session):
     session.verify.return_value = None
     _run(session, [_spark_failure(POST_COMMIT), mock.Mock()])
     assert session.sql == [TAGGED] * 2
-    session.sleep.assert_called_once_with(30.0)
+    session.wait.assert_called_once_with(30.0)
 
 
 def test_unattributable_write_is_not_run_again(session):
@@ -585,10 +674,33 @@ def test_cancellation_during_probe_backoff_does_not_rerun(session):
     session.handle._fail_fast_cancelled.wait = mock.Mock(
         side_effect=lambda _: session.handle._fail_fast_cancelled.set() or True
     )
-    with pytest.raises(DbtRuntimeError, match="cancelled"):
+    with pytest.raises(SessionCancelled):
         session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
     session.spark.sql.assert_called_once_with(TAGGED)
     session.verify.assert_called_once_with("first")
+
+
+def test_session_cancellation_interrupts_statement_backoff(session):
+    session.spark.sql.side_effect = _spark_failure(POST_COMMIT, "statement timed out")
+    session.handle._fail_fast_cancelled.wait = mock.Mock(
+        side_effect=lambda _: session.handle.mark_fail_fast_cancelled() or True
+    )
+    with pytest.raises(SessionCancelled):
+        session.manager.add_query("select 1", auto_begin=False)
+
+    session.handle._fail_fast_cancelled.wait.assert_called_once()
+    session.spark.sql.assert_called_once_with("select 1")
+
+
+def test_statement_retry_opt_out_skips_tagged_replacement_recovery(session):
+    session.manager.get_thread_connection().credentials.session_statement_retries = False
+    failure = _spark_failure(POST_COMMIT, "post-commit timed out")
+    with pytest.raises(DbtRuntimeError, match="post-commit timed out") as raised:
+        _run(session, [failure, AssertionError("replacement was replayed")])
+    assert raised.value.__context__ is failure
+    assert session.sql == [TAGGED]
+    session.verify.assert_not_called()
+    session.wait.assert_not_called()
 
 
 def test_ineligible_error_is_raised_without_probing(session):
@@ -600,7 +712,7 @@ def test_ineligible_error_is_raised_without_probing(session):
 def test_unmarked_session_replace_keeps_configured_retry(session, monkeypatch):
     monkeypatch.undo()
     session.spark.sql.side_effect = [_spark_failure(POST_COMMIT), mock.Mock()]
-    with mock.patch("dbt.adapters.fabricspark.connections.time.sleep") as sleep:
+    with mock.patch.object(session.handle, "wait_for_retry") as sleep:
         session.manager.add_query(CTAS.format(option=""), auto_begin=False)
     assert session.spark.sql.call_count == 2
     sleep.assert_called_once_with(30.0)
@@ -618,6 +730,25 @@ def _dbt(sql, node="model.p.a"):
 ENSURE = _dbt("create database if not exists insights_raw.dbo")
 
 
+def test_statement_retry_opt_out_still_signals_catalog_backpressure(session):
+    session.manager.get_thread_connection().credentials.session_statement_retries = False
+    session.manager._job_retry_policy = PRE_WRITE
+    limiter = session.manager._backpressure = CatalogBackpressure(64, 16, 120)
+    failure = _spark_failure(FUTURE_WAIT + DRIVER_ANALYSIS, FUTURE_TIMEOUT)
+    session.spark.sql.side_effect = failure
+
+    with (
+        mock.patch.object(session.handle, "wait_for_retry") as sleep,
+        pytest.raises(DbtRuntimeError, match="Future timed out") as caught,
+    ):
+        session.manager.add_query(ENSURE, auto_begin=False)
+
+    assert caught.value.__context__ is failure
+    session.spark.sql.assert_called_once()
+    sleep.assert_not_called()
+    assert limiter.limit == 32
+
+
 def test_prewrite_catalog_failures_retry_without_history_checks(session):
     session.manager._job_retry_policy = PRE_WRITE
     session.manager._backpressure = CatalogBackpressure(64, 16, 120)
@@ -628,7 +759,7 @@ def test_prewrite_catalog_failures_retry_without_history_checks(session):
 
     assert session.sql == [TAGGED] * 5
     session.verify.assert_not_called()
-    delays = [call.args[0] for call in session.sleep.call_args_list]
+    delays = [call.args[0] for call in session.wait.call_args_list]
     assert 15 <= delays[0] <= 30 and all(30 <= delay <= 60 for delay in delays[1:])
     assert session.manager._backpressure.limit == 16
 
@@ -648,7 +779,7 @@ def test_abfs_metadata_uses_analysis_budget_and_backpressure(session, method, me
         else "select * from source where false limit 0"
     )
 
-    with mock.patch("dbt.adapters.fabricspark.connections.time.sleep") as sleep:
+    with mock.patch.object(session.handle, "wait_for_retry") as sleep:
         session.manager.add_query(sql, auto_begin=False)
 
     assert session.spark.sql.call_args_list == [mock.call(TAGGED if tagged else sql)] * 8
@@ -668,7 +799,7 @@ def test_abfs_metadata_attempt_cap_and_analysis_opt_out(session, enabled, attemp
     session.spark.sql.side_effect = failure
 
     with (
-        mock.patch("dbt.adapters.fabricspark.connections.time.sleep"),
+        mock.patch.object(session.handle, "wait_for_retry"),
         pytest.raises(Exception, match="OperationTimedOut"),
     ):
         session.manager.add_query("select * from source where false limit 0", auto_begin=False)
@@ -709,8 +840,9 @@ def test_prewrite_retries_stop_at_the_attempt_cap_or_window(session, window, sub
     with (
         mock.patch("dbt.adapters.fabricspark.message_retry.random.uniform", lambda _, cap: cap),
         mock.patch("dbt.adapters.fabricspark.connections.time.monotonic", lambda: now[0]),
-        mock.patch(
-            "dbt.adapters.fabricspark.connections.time.sleep",
+        mock.patch.object(
+            session.handle,
+            "wait_for_retry",
             side_effect=lambda delay: now.__setitem__(0, now[0] + delay),
         ),
         pytest.raises(Exception, match="Future timed out"),
@@ -729,7 +861,7 @@ def test_prewrite_retry_never_starts_after_the_window(session, oversleep, admiss
 
     class SlowAdmission:
         @contextmanager
-        def permit(self):
+        def permit(self, check_cancelled=None):
             if admissions:
                 now[0] += admission_wait
             admissions.append("in")
@@ -749,8 +881,9 @@ def test_prewrite_retry_never_starts_after_the_window(session, oversleep, admiss
     with (
         mock.patch("dbt.adapters.fabricspark.message_retry.random.uniform", lambda _, cap: cap),
         mock.patch("dbt.adapters.fabricspark.connections.time.monotonic", lambda: now[0]),
-        mock.patch(
-            "dbt.adapters.fabricspark.connections.time.sleep",
+        mock.patch.object(
+            session.handle,
+            "wait_for_retry",
             side_effect=lambda delay: now.__setitem__(0, now[0] + delay + oversleep),
         ),
         pytest.raises(Exception, match="Future timed out"),
@@ -769,8 +902,9 @@ def test_only_completed_statements_count_as_backpressure_progress(session):
     with (
         mock.patch("dbt.adapters.fabricspark.message_retry.random.uniform", lambda _, cap: cap),
         mock.patch("dbt.adapters.fabricspark.connections.time.monotonic", lambda: now[0]),
-        mock.patch(
-            "dbt.adapters.fabricspark.connections.time.sleep",
+        mock.patch.object(
+            session.handle,
+            "wait_for_retry",
             side_effect=lambda delay: now.__setitem__(0, now[0] + delay + 100),
         ),
         pytest.raises(Exception, match="Future timed out"),
@@ -793,7 +927,7 @@ def test_fresh_replacement_is_admitted_and_never_starts_after_the_window(
 
     class Admission:
         @contextmanager
-        def permit(self):
+        def permit(self, check_cancelled=None):
             admissions.append("in")
             try:
                 yield
@@ -817,7 +951,7 @@ def test_fresh_replacement_is_admitted_and_never_starts_after_the_window(
     with (
         mock.patch("dbt.adapters.fabricspark.message_retry.random.uniform", lambda _, cap: cap),
         mock.patch("dbt.adapters.fabricspark.connections.time.monotonic", lambda: now[0]),
-        mock.patch("dbt.adapters.fabricspark.connections.time.sleep"),
+        mock.patch.object(session.handle, "wait_for_retry"),
         nullcontext() if replaced else pytest.raises(DbtRuntimeError, match="window ended"),
     ):
         session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
@@ -948,6 +1082,63 @@ def test_invalidation_makes_waiting_and_later_callers_ensure_again():
     waiting.join(5)
 
     assert results == {"waiting": False, "later": False}
+
+
+def test_namespace_waiter_preserves_leader_cancellation():
+    cache = NamespaceCache()
+    joined = threading.Event()
+    errors = []
+
+    def ensure():
+        try:
+            with cache.ensure(ENSURE):
+                errors.append(None)
+        except Exception as exc:
+            errors.append(exc)
+
+    with pytest.raises(SessionCancelled, match="leader cancelled"):
+        with cache.ensure(ENSURE):
+            flight = cache._flights[("insights_raw", "dbo")]
+            wait = flight.done.wait
+            flight.done.wait = lambda: joined.set() or wait()
+            waiter = threading.Thread(target=ensure, daemon=True)
+            waiter.start()
+            assert joined.wait(5)
+            raise SessionCancelled("leader cancelled")
+
+    waiter.join(5)
+    assert not waiter.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], SessionCancelled)
+    assert errors[0].msg == "leader cancelled"
+
+
+@pytest.mark.parametrize("leader_finished", [False, True])
+def test_namespace_waiter_rechecks_own_session_cancellation(leader_finished):
+    manager, handle = _session_manager()
+    cache = manager._namespace_cache = NamespaceCache()
+
+    with cache.ensure(ENSURE):
+        flight = cache._flights[("insights_raw", "dbo")]
+
+        def cancel_while_waiting(timeout=None):
+            assert timeout is not None and 0 < timeout <= 0.1
+            if wait.call_count > 1:
+                pytest.fail("waited again after cancellation")
+            handle.mark_fail_fast_cancelled()
+            return leader_finished
+
+        with (
+            mock.patch.object(flight.done, "wait", side_effect=cancel_while_waiting) as wait,
+            pytest.raises(SessionCancelled),
+        ):
+            manager.add_query(ENSURE, auto_begin=False)
+        handle._spark_session.sql.assert_not_called()
+
+    with cache.ensure(ENSURE) as cached:
+        assert cached
+    with pytest.raises(SessionCancelled):
+        manager.add_query(ENSURE, auto_begin=False)
 
 
 def test_skipped_namespace_statement_returns_no_rows():

@@ -11,6 +11,10 @@ _CATALOG = "com.microsoft.fabric.spark.catalog."
 _ABFS = "org.apache.hadoop.fs.azurebfs.services."
 
 
+class SessionCancelled(DbtRuntimeError):
+    pass
+
+
 def initial_catalog_lookup(exc: Exception) -> bool:
     from py4j.protocol import Py4JError
 

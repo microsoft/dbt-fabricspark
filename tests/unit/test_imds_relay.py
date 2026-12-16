@@ -1,4 +1,4 @@
-# Router cases adapted from openivm/ivm-bench@935e5f3d189c1a87fb409888cc357f676803581d
+# Router cases adapted from upstream revision 935e5f3d189c1a87fb409888cc357f676803581d
 # (src/containers/dbt-server/tests/test_imds_relay_router.py), MIT License,
 # Copyright (c) 2026 Raki; full notice in tools/scripts/ci/imds_relay_router.py.
 import importlib.util

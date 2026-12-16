@@ -33,6 +33,13 @@ DEFAULT_SESSION_ID_FILENAME = "livy-session-id.txt"
 DEFAULT_STREAM_STOP_TIMEOUT_SECONDS = 30.0
 
 
+def _validate_session_statement_retries(value: Any) -> None:
+    if not isinstance(value, bool):
+        raise DbtRuntimeError(
+            "session_statement_retries must be true or false, not a quoted string or a number"
+        )
+
+
 def _validate_experimental_flag(value: Any) -> None:
     if not isinstance(value, bool):
         raise DbtRuntimeError(
@@ -185,6 +192,7 @@ class FabricSparkCredentials(Credentials):
     # ``DBT_FABRICSPARK_SKIP_OPTIMIZE`` environment variable disables it outright.
     auto_optimize: bool = True
     enable_experimental_unstable: bool = False
+    session_statement_retries: bool = True
 
     def __repr__(self) -> str:
         """Mask sensitive fields in repr to prevent credential leakage in logs/tracebacks."""
@@ -205,6 +213,7 @@ class FabricSparkCredentials(Credentials):
     @classmethod
     def __pre_deserialize__(cls, data: Any) -> Any:
         _validate_experimental_flag(data.get("enable_experimental_unstable", False))
+        _validate_session_statement_retries(data.get("session_statement_retries", True))
         _validate_stream_stop_timeout_seconds(
             data.get("stream_stop_timeout_seconds", DEFAULT_STREAM_STOP_TIMEOUT_SECONDS)
         )
@@ -247,9 +256,12 @@ class FabricSparkCredentials(Credentials):
         ):
             raise DbtRuntimeError("Set only one of shortcuts_json_file and shortcuts_json_str")
         _validate_experimental_flag(self.enable_experimental_unstable)
+        _validate_session_statement_retries(self.session_statement_retries)
         _validate_stream_stop_timeout_seconds(self.stream_stop_timeout_seconds)
         if self.method is None:
             raise DbtRuntimeError("Must specify `method` in profile")
+        if not self.session_statement_retries and not self.is_session_method:
+            raise DbtRuntimeError("session_statement_retries: false requires method: session")
 
         # Fabric-specific validations
         if not self.is_local_mode:
@@ -470,6 +482,7 @@ class FabricSparkCredentials(Credentials):
             "workspace_name",
             "quote_identifiers",
             "auto_optimize",
+            "session_statement_retries",
             "enable_job_retry",
             "job_retry_on_messages",
             "job_retry_max_attempts",

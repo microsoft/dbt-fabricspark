@@ -22,7 +22,8 @@ class Metrics(object):
         """
         Convert seconds to minutes and seconds
         """
-        return divmod(int(seconds), 60)
+        whole_seconds = int(seconds)
+        return whole_seconds // 60, whole_seconds % 60
 
     def addTaskMetrics(self, taskName, durationInSeconds, status, cleanupDuration=None):
         """

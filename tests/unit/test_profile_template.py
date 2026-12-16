@@ -20,6 +20,11 @@ def test_profile_template_is_valid_yaml() -> None:
     assert session == {
         "_fixed_method": "session",
         "_fixed_spark_config": {"name": "dbt-fabricspark-session"},
+        "session_statement_retries": {
+            "hint": "When false, surface failed session SQL statements without resubmitting them.",
+            "type": "bool",
+            "default": True,
+        },
         "stream_stop_timeout_seconds": {
             "hint": (
                 "Experimental, session-only. Maximum total seconds to wait for streaming "

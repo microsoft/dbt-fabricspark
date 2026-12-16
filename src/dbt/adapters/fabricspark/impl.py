@@ -41,6 +41,7 @@ from dbt.adapters.fabricspark import (
     onelake,
 )
 from dbt.adapters.fabricspark.relation import FabricSparkRelation
+from dbt.adapters.fabricspark.session_retry import SessionCancelled
 from dbt.adapters.sql import SQLAdapter
 
 logger = AdapterLogger("fabricspark")
@@ -634,6 +635,8 @@ class FabricSparkAdapter(SQLAdapter):
             table_results = self.execute_macro(
                 DESCRIBE_TABLE_EXTENDED_MACRO_NAME, kwargs={"table_name": table_name}
             )
+        except SessionCancelled:
+            raise
         except DbtRuntimeError as e:
             logger.debug(f"Error while retrieving information about {table_name}: {e.msg}")
             table_results = AttrDict()
@@ -792,6 +795,8 @@ class FabricSparkAdapter(SQLAdapter):
                     relation_info_func=self._get_relation_information,
                     schema_relation=schema_relation,
                 )
+            except SessionCancelled:
+                raise
             except DbtRuntimeError as e:
                 errmsg = getattr(e, "msg", "")
                 if (
@@ -814,6 +819,8 @@ class FabricSparkAdapter(SQLAdapter):
                 relation_info_func=self._get_relation_information,
                 schema_relation=schema_relation,
             )
+        except SessionCancelled:
+            raise
         except DbtRuntimeError as e:
             errmsg = getattr(e, "msg", "")
             if (
@@ -835,6 +842,8 @@ class FabricSparkAdapter(SQLAdapter):
                         relation_info_func=self._get_relation_information_using_describe,
                         schema_relation=schema_relation,
                     )
+                except SessionCancelled:
+                    raise
                 except DbtRuntimeError as e:
                     description = "Error while retrieving information about"
                     logger.debug(f"{description} {schema_relation}: {e.msg}")
@@ -898,6 +907,9 @@ class FabricSparkAdapter(SQLAdapter):
         return pos
 
     def get_columns_in_relation(self, relation: BaseRelation) -> List[FabricSparkColumn]:
+        from dbt.adapters.contracts.connection import ConnectionState
+        from dbt.adapters.fabricspark.session import SessionConnectionWrapper
+
         columns = []
         # Retry once on transient errors — Fabric Livy sessions can
         # occasionally return errors under concurrent load.
@@ -908,6 +920,8 @@ class FabricSparkAdapter(SQLAdapter):
                 )
                 columns = self.parse_describe_extended(relation, rows)
                 break
+            except SessionCancelled:
+                raise
             except DbtRuntimeError as e:
                 # spark would throw error when table doesn't exist, where other
                 # CDW would just return and empty list, normalizing the behavior here
@@ -915,11 +929,22 @@ class FabricSparkAdapter(SQLAdapter):
                 found_msgs = (msg in errmsg for msg in TABLE_OR_VIEW_NOT_FOUND_MESSAGES)
                 if any(found_msgs):
                     break
-                if attempt == 0:
+                if attempt == 0 and self.config.credentials.session_statement_retries:
                     import time as _time
 
                     logger.debug(f"Retrying get_columns_in_relation for {relation}: {errmsg}")
-                    _time.sleep(2)
+                    connection = (
+                        self.connections.get_if_exists() if self.is_session_method() else None
+                    )
+                    wrapper = (
+                        connection.handle
+                        if connection is not None and connection.state == ConnectionState.OPEN
+                        else None
+                    )
+                    if isinstance(wrapper, SessionConnectionWrapper):
+                        wrapper.handle.wait_for_retry(2)
+                    else:
+                        _time.sleep(2)
                     continue
                 raise e
         return columns

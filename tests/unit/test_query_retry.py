@@ -555,7 +555,8 @@ def test_catalog_permit_wait_rechecks_session_cancellation():
     manager, handle = _session_manager()
     manager._backpressure = limiter = CatalogBackpressure(1, 1, 60)
 
-    def cancel_while_waiting(*_):
+    def cancel_while_waiting(timeout=None):
+        assert timeout is not None and 0 < timeout <= 0.1
         if wait.call_count > 1:
             pytest.fail("waited again after cancellation")
         handle.mark_fail_fast_cancelled()
@@ -1120,7 +1121,8 @@ def test_namespace_waiter_rechecks_own_session_cancellation(leader_finished):
     with cache.ensure(ENSURE):
         flight = cache._flights[("insights_raw", "dbo")]
 
-        def cancel_while_waiting(*_):
+        def cancel_while_waiting(timeout=None):
+            assert timeout is not None and 0 < timeout <= 0.1
             if wait.call_count > 1:
                 pytest.fail("waited again after cancellation")
             handle.mark_fail_fast_cancelled()

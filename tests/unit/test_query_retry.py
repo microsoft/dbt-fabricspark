@@ -552,18 +552,23 @@ def test_invocation_cleanup_retires_only_cancelled_open_session_connections():
 
 
 def test_catalog_permit_wait_rechecks_session_cancellation():
-    _, handle = _session_manager()
-    limiter = CatalogBackpressure(1, 1, 60)
+    manager, handle = _session_manager()
+    manager._backpressure = limiter = CatalogBackpressure(1, 1, 60)
+
+    def cancel_while_waiting(*_):
+        if wait.call_count > 1:
+            pytest.fail("waited again after cancellation")
+        handle.mark_fail_fast_cancelled()
+
     with limiter.permit():
         with (
             mock.patch.object(
-                limiter._condition, "wait", side_effect=lambda _: handle.mark_fail_fast_cancelled()
+                limiter._condition, "wait", side_effect=cancel_while_waiting
             ) as wait,
             pytest.raises(SessionCancelled),
-            limiter.permit(handle.require_not_cancelled),
         ):
-            pytest.fail("cancelled worker acquired a permit")
-    wait.assert_called_once_with(0.1)
+            manager.add_query("select 1", auto_begin=False)
+    handle._spark_session.sql.assert_not_called()
 
 
 @pytest.fixture
@@ -1105,6 +1110,33 @@ def test_namespace_waiter_preserves_leader_cancellation():
     assert len(errors) == 1
     assert isinstance(errors[0], SessionCancelled)
     assert errors[0].msg == "leader cancelled"
+
+
+@pytest.mark.parametrize("leader_finished", [False, True])
+def test_namespace_waiter_rechecks_own_session_cancellation(leader_finished):
+    manager, handle = _session_manager()
+    cache = manager._namespace_cache = NamespaceCache()
+
+    with cache.ensure(ENSURE):
+        flight = cache._flights[("insights_raw", "dbo")]
+
+        def cancel_while_waiting(*_):
+            if wait.call_count > 1:
+                pytest.fail("waited again after cancellation")
+            handle.mark_fail_fast_cancelled()
+            return leader_finished
+
+        with (
+            mock.patch.object(flight.done, "wait", side_effect=cancel_while_waiting) as wait,
+            pytest.raises(SessionCancelled),
+        ):
+            manager.add_query(ENSURE, auto_begin=False)
+        handle._spark_session.sql.assert_not_called()
+
+    with cache.ensure(ENSURE) as cached:
+        assert cached
+    with pytest.raises(SessionCancelled):
+        manager.add_query(ENSURE, auto_begin=False)
 
 
 def test_skipped_namespace_statement_returns_no_rows():

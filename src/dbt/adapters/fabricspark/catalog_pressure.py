@@ -95,7 +95,11 @@ class NamespaceCache:
         self._disabled = False
 
     @contextmanager
-    def ensure(self, sql: str) -> Iterator[bool]:
+    def ensure(
+        self, sql: str, check_cancelled: Callable[[], None] | None = None
+    ) -> Iterator[bool]:
+        if check_cancelled is not None:
+            check_cancelled()
         key = namespace_key(sql)
         if key is None or self._disabled:
             yield False
@@ -109,11 +113,18 @@ class NamespaceCache:
                 flight = self._flights[key] = _Flight(self._generation)
         if known:
             logger.debug(f"Namespace already ensured in this invocation: {name}")
+            if check_cancelled is not None:
+                check_cancelled()
             yield True
             return
         assert flight is not None
         if not leader:
-            flight.done.wait()
+            if check_cancelled is None:
+                flight.done.wait()
+            else:
+                while not flight.done.wait(0.1):
+                    check_cancelled()
+                check_cancelled()
             with self._lock:
                 current = flight.generation == self._generation and not self._disabled
             if not current:

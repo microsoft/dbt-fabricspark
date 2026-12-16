@@ -602,7 +602,6 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                 sql, receipt = DeltaReceipt.prepare(cursor.handle._spark_session, sql)
 
             def submit(statement: str, statement_bindings: Optional[Any]) -> bool:
-                check_cancelled = cursor.handle.require_not_cancelled if is_session else None
                 with backpressure.permit(check_cancelled) if backpressure else nullcontext():
                     if deadline is not None and time.monotonic() > deadline:
                         return False
@@ -733,7 +732,14 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     MessageRetryPolicy.disabled(),
                 )
                 cached = namespaces is not None and not bindings
-                with namespaces.ensure(sql) if cached else nullcontext(False) as known:
+                check_cancelled = (
+                    cursor.handle.require_not_cancelled
+                    if connection.credentials.method == FabricSparkConnectionMethod.SESSION
+                    else None
+                )
+                with (
+                    namespaces.ensure(sql, check_cancelled) if cached else nullcontext(False)
+                ) as known:
                     if known:
                         cursor = _EmptyResult()
                     else:

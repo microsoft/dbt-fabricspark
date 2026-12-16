@@ -551,6 +551,21 @@ def test_invocation_cleanup_retires_only_cancelled_open_session_connections():
     assert lazy.state == ConnectionState.INIT
 
 
+def test_catalog_permit_wait_rechecks_session_cancellation():
+    _, handle = _session_manager()
+    limiter = CatalogBackpressure(1, 1, 60)
+    with limiter.permit():
+        with (
+            mock.patch.object(
+                limiter._condition, "wait", side_effect=lambda _: handle.mark_fail_fast_cancelled()
+            ) as wait,
+            pytest.raises(SessionCancelled),
+            limiter.permit(handle.require_not_cancelled),
+        ):
+            pytest.fail("cancelled worker acquired a permit")
+    wait.assert_called_once_with(0.1)
+
+
 @pytest.fixture
 def session(monkeypatch):
     manager, handle = _session_manager()
@@ -840,7 +855,7 @@ def test_prewrite_retry_never_starts_after_the_window(session, oversleep, admiss
 
     class SlowAdmission:
         @contextmanager
-        def permit(self):
+        def permit(self, check_cancelled=None):
             if admissions:
                 now[0] += admission_wait
             admissions.append("in")
@@ -906,7 +921,7 @@ def test_fresh_replacement_is_admitted_and_never_starts_after_the_window(
 
     class Admission:
         @contextmanager
-        def permit(self):
+        def permit(self, check_cancelled=None):
             admissions.append("in")
             try:
                 yield

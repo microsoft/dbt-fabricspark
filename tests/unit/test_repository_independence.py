@@ -1,20 +1,31 @@
 import os
-import re
 import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FORBIDDEN_WORDS = ("open" + "i" + "vm", "i" + "vm")
-PATTERN = r"(^|[^a-zA-Z0-9])(" + "|".join(FORBIDDEN_WORDS) + r")([^a-zA-Z0-9]|$)"
+FORBIDDEN_BYTES = tuple(word.encode("ascii") for word in FORBIDDEN_WORDS)
 
 
 def test_repository_does_not_reference_specific_engines():
     paths = subprocess.check_output(["git", "ls-files", "--cached", "-z"], cwd=ROOT)
-    path_pattern = re.compile(PATTERN.encode(), re.IGNORECASE | re.ASCII)
-    path_hits = {os.fsdecode(path) for path in paths.split(b"\0") if path_pattern.search(path)}
+    path_hits = {
+        os.fsdecode(path)
+        for path in paths.split(b"\0")
+        if any(word in path.lower() for word in FORBIDDEN_BYTES)
+    }
 
     contents = subprocess.run(
-        ["git", "grep", "--cached", "--no-textconv", "-a", "-Eilz", "-e", PATTERN, "--"],
+        [
+            "git",
+            "grep",
+            "--cached",
+            "--no-textconv",
+            "-a",
+            "-Filz",
+            *(arg for word in FORBIDDEN_WORDS for arg in ("-e", word)),
+            "--",
+        ],
         cwd=ROOT,
         env={**os.environ, "LC_ALL": "C"},
         capture_output=True,

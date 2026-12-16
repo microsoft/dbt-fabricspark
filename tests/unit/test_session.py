@@ -262,14 +262,14 @@ def test_cancel_all_jobs_marks_other_connections_on_the_same_context() -> None:
         interrupted.require_not_cancelled()
 
 
-@pytest.mark.parametrize("phase", ["sql", "collect"])
+@pytest.mark.parametrize("phase", ["sql", "collect", "seed"])
 def test_spark_error_after_fail_fast_preserves_cancellation(phase):
     spark_session = MagicMock()
     connection = _make_session_connection(spark_session)
     cursor = connection.cursor()
     spark_error = FakeAnalysisException("spark job interrupted")
 
-    def interrupt(*args):
+    def interrupt(*args, **kwargs):
         connection.mark_fail_fast_cancelled()
         raise spark_error
 
@@ -278,10 +278,15 @@ def test_spark_error_after_fail_fast_preserves_cancellation(phase):
 
         def execute():
             cursor.execute("select 1")
-    else:
+    elif phase == "collect":
         spark_session.sql.return_value.collect.side_effect = interrupt
         cursor.execute("select 1")
         execute = cursor.fetchall
+    else:
+        spark_session.createDataFrame.return_value.selectExpr.return_value.write.insertInto.side_effect = interrupt
+
+        def execute():
+            cursor.execute_seed_insert([["1"]], "value STRING", ["value"], "target", 1)
 
     with pytest.raises(SessionCancelled, match="another dbt node failed") as raised:
         execute()

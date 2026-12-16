@@ -188,6 +188,17 @@ class SessionCursor:
 
     @contextmanager
     def _job_group(self) -> Iterator[None]:
+        try:
+            with self._spark_job_group():
+                yield
+        except SessionCancelled:
+            raise
+        except Exception:
+            self._connection.require_not_cancelled()
+            raise
+
+    @contextmanager
+    def _spark_job_group(self) -> Iterator[None]:
         self._connection.require_not_cancelled()
         if self._job_group_id is None or self._job_description is None:
             yield
@@ -222,11 +233,7 @@ class SessionCursor:
         try:
             with self._job_group():
                 self._connection.require_not_cancelled()
-                try:
-                    self._df = self._spark_session.sql(sql)
-                except Exception:
-                    self._connection.require_not_cancelled()
-                    raise
+                self._df = self._spark_session.sql(sql)
         except self._analysis_error as exc:
             raise DbtRuntimeError(str(exc)) from exc
 
@@ -270,11 +277,7 @@ class SessionCursor:
         if self._rows is None and self._df is not None:
             with self._job_group():
                 self._connection.require_not_cancelled()
-                try:
-                    self._rows = self._df.collect()
-                except Exception:
-                    self._connection.require_not_cancelled()
-                    raise
+                self._rows = self._df.collect()
         return self._rows
 
     def fetchmany(self, size: Optional[int] = None) -> Optional[list[Row]]:

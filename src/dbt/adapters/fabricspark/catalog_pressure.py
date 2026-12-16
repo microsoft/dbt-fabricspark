@@ -187,12 +187,18 @@ class CatalogBackpressure:
             return self._limit
 
     @contextmanager
-    def permit(self) -> Iterator[None]:
+    def permit(self, check_cancelled: Callable[[], None] | None = None) -> Iterator[None]:
         with self._condition:
             self._waiting += 1
             try:
                 while self._running >= self._restore():
-                    self._condition.wait(self._until_restore())
+                    timeout = self._until_restore()
+                    if check_cancelled is not None:
+                        check_cancelled()
+                        timeout = 0.1 if timeout is None else min(timeout, 0.1)
+                    self._condition.wait(timeout)
+                if check_cancelled is not None:
+                    check_cancelled()
             finally:
                 self._waiting -= 1
             self._running += 1

@@ -10,7 +10,6 @@
 - [High-concurrency Livy](./HIGH_CONCURRENCY.md)
 - [Shortcuts](./SHORTCUTS.md)
 - [Publish descriptions to the Lakehouse Table overview](./PERSIST_DOCS_ONELAKE.md)
-- [Guarded OpenIVM refresh](./OPENIVM_GUARDED_REFRESH.md)
 - [Materialized Lake Views](./MATERIALIZED_LAKE_VIEWS.md)
 - [FAQs](./FAQ.md)
 - [Continuous integration](./CI.md)

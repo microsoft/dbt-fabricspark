@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Raki
 #
-# Login and keep-warm flow adapted from openivm/ivm-bench@935e5f3d189c1a87fb409888cc357f676803581d
+# Login and keep-warm flow adapted from upstream revision 935e5f3d189c1a87fb409888cc357f676803581d
 # (src/containers/dbt-server/services/fabric.py) under the MIT License; the full
 # notice is in imds_relay_router.py.
 """Run the IMDS relay bridge for a CI job.

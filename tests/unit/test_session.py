@@ -22,7 +22,6 @@ from dbt.adapters.fabricspark.session import (
     _StreamStopWorker,
 )
 from dbt.adapters.fabricspark.session_retry import SessionCancelled
-from dbt.adapters.fabricspark.telemetry import adapter_span, capture_adapter_spans
 
 
 class FakeAnalysisException(Exception):
@@ -35,32 +34,6 @@ def _make_session_connection(spark_session: Any) -> SessionConnection:
     connection._analysis_error = FakeAnalysisException
     connection._fail_fast_cancelled = threading.Event()
     return connection
-
-
-def test_openivm_probe_on_one_session_does_not_block_another():
-    from concurrent.futures import ThreadPoolExecutor
-
-    slow = _make_session_connection(MagicMock())
-    fast = _make_session_connection(MagicMock())
-    started = threading.Event()
-    release = threading.Event()
-
-    def discover():
-        started.set()
-        assert release.wait(5)
-        return frozenset({"guarded"})
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        pending = pool.submit(slow.supports_openivm_capability, "guarded", discover)
-        try:
-            assert started.wait(5)
-            independent = pool.submit(
-                fast.supports_openivm_capability, "guarded", lambda: frozenset({"guarded"})
-            )
-            assert independent.result(timeout=3)
-        finally:
-            release.set()
-        assert pending.result(timeout=5)
 
 
 def _make_session_cursor(spark_session: Any) -> SessionCursor:
@@ -85,82 +58,6 @@ def _make_session_cursor(spark_session: Any) -> SessionCursor:
 )
 def test_dbt_job_description(sql: str, expected: str) -> None:
     assert _dbt_job_description(sql) == expected
-
-
-def test_session_spans_link_sql_collect_and_failure_to_captured_model():
-    spark = MagicMock()
-    data_frame = spark.sql.return_value
-    data_frame.collect.side_effect = [(("first",),), FakeAnalysisException("query failed")]
-    records = []
-    cursor = _make_session_cursor(spark)
-    context = {
-        "campaign_id": "campaign",
-        "request_id": "request",
-        "correlation_id": "correlation",
-        "dbt_node_id": "model.package.orders.v2",
-        "parent_span_id": "runner",
-        "clock_domain_id": "python:runner",
-    }
-    with capture_adapter_spans(records.append, context), adapter_span("adapter.query_hash"):
-        cursor.execute("SHOW TBLPROPERTIES orders")
-        assert cursor.fetchall() == (("first",),)
-        cursor.execute("SHOW TBLPROPERTIES orders")
-        with pytest.raises(FakeAnalysisException):
-            cursor.fetchall()
-
-    (
-        first_sql,
-        first_dispatch,
-        first_collect,
-        first_fetch,
-        second_sql,
-        second_dispatch,
-        second_collect,
-        second_fetch,
-        hash_lookup,
-    ) = records
-    assert first_sql["operation"] == "adapter.sql"
-    assert first_collect["operation"] == "adapter.collect"
-    assert first_sql["spark_job_group_id"] == first_collect["spark_job_group_id"]
-    assert second_sql["spark_job_group_id"] != first_sql["spark_job_group_id"]
-    assert second_collect["status"] == "failed"
-    assert (
-        first_dispatch["operation"] == second_dispatch["operation"] == "adapter.session_dispatch"
-    )
-    assert (
-        first_fetch["operation"] == second_fetch["operation"] == "adapter.session_fetch_dispatch"
-    )
-    for child, parent in (
-        (first_sql, first_dispatch),
-        (second_sql, second_dispatch),
-        (first_collect, first_fetch),
-        (second_collect, second_fetch),
-        (first_dispatch, hash_lookup),
-    ):
-        assert child["parent_span_id"] == parent["span_id"]
-        assert 0 <= child["duration_ns"] <= parent["duration_ns"]
-    assert second_fetch["status"] == "failed"
-    assert hash_lookup["parent_span_id"] == context["parent_span_id"]
-    assert all(record["dbt_node_id"] == context["dbt_node_id"] for record in records)
-    assert all(record["clock_domain_id"] == context["clock_domain_id"] for record in records)
-
-
-def test_openivm_capability_is_reused_only_for_the_same_spark_session():
-    spark = MagicMock()
-    lookup = MagicMock(
-        side_effect=[FakeAnalysisException("probe failed"), frozenset({"guarded"}), frozenset()]
-    )
-    connection = _make_session_connection(spark)
-    with pytest.raises(FakeAnalysisException, match="probe failed"):
-        connection.supports_openivm_capability("guarded", lookup)
-    assert connection.supports_openivm_capability("guarded", lookup)
-    assert _make_session_connection(spark).supports_openivm_capability("guarded", lookup)
-    assert not connection.supports_openivm_capability("table_id", lookup)
-    assert not _make_session_connection(MagicMock()).supports_openivm_capability("guarded", lookup)
-    assert lookup.call_count == 3
-    connection.mark_fail_fast_cancelled()
-    with pytest.raises(DbtRuntimeError, match="cancelled"):
-        connection.supports_openivm_capability("guarded", lookup)
 
 
 def test_credentials_session_mode() -> None:
@@ -324,15 +221,10 @@ def test_session_cancellation_is_shared_by_existing_and_new_cursors() -> None:
 
     first_wrapper.cancel()
 
-    spans = []
     with (
-        capture_adapter_spans(spans.append, {}),
         pytest.raises(DbtRuntimeError, match="another dbt node failed"),
     ):
         existing_cursor.execute("select 1")
-    assert [(span["operation"], span["status"]) for span in spans] == [
-        ("adapter.session_dispatch", "cancelled")
-    ]
     with pytest.raises(DbtRuntimeError, match="another dbt node failed"):
         second_wrapper.cursor().execute("select 1")
     with pytest.raises(DbtRuntimeError, match="another dbt node failed"):
@@ -370,27 +262,8 @@ def test_cancel_all_jobs_marks_other_connections_on_the_same_context() -> None:
         interrupted.require_not_cancelled()
 
 
-def test_session_statement_succeeds_when_span_export_and_logging_fail(capfd):
-    spark_session = MagicMock()
-    cursor = _make_session_connection(spark_session).cursor()
-    emit = MagicMock(side_effect=ValueError("export failed"))
-    with (
-        capture_adapter_spans(emit, {}),
-        patch("dbt.adapters.fabricspark.telemetry._logger.exception", side_effect=OSError),
-    ):
-        cursor.execute("insert into target values (1)")
-    spark_session.sql.assert_called_once_with("insert into target values (1)")
-    assert "logging also failed" in capfd.readouterr().err
-
-
-@pytest.mark.parametrize(
-    ("phase", "expected"),
-    [
-        ("sql", ("adapter.sql", "adapter.session_dispatch")),
-        ("collect", ("adapter.collect", "adapter.session_fetch_dispatch")),
-    ],
-)
-def test_spark_error_after_fail_fast_cancels_both_spans(phase, expected):
+@pytest.mark.parametrize("phase", ["sql", "collect"])
+def test_spark_error_after_fail_fast_preserves_cancellation(phase):
     spark_session = MagicMock()
     connection = _make_session_connection(spark_session)
     cursor = connection.cursor()
@@ -410,16 +283,9 @@ def test_spark_error_after_fail_fast_cancels_both_spans(phase, expected):
         cursor.execute("select 1")
         execute = cursor.fetchall
 
-    spans = []
-    with (
-        capture_adapter_spans(spans.append, {}),
-        pytest.raises(DbtRuntimeError, match="another dbt node failed") as raised,
-    ):
+    with pytest.raises(SessionCancelled, match="another dbt node failed") as raised:
         execute()
     assert raised.value.__context__ is spark_error
-    assert [(span["operation"], span["status"]) for span in spans] == [
-        (operation, "cancelled") for operation in expected
-    ]
 
 
 def test_session_cursor_rechecks_cancellation_immediately_before_sql() -> None:

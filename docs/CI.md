@@ -5,11 +5,6 @@ runs `npx nx affected` for `build`, `lint` and `test` with `--configuration=ci`,
 `npm run fail-on-untracked-files`. Functional tests run against two MSIT workspaces
 through `FABRIC_API`.
 
-Pull requests always run the live suite. For a manual run without Fabric access,
-select **Run workflow** on the Continuous Integration workflow and enable
-`offline`. This runs build, lint, unit tests and local end-to-end tests without
-the IMDS relay, Fabric preflight or live functional tests.
-
 ## Authentication
 
 CI signs in through an IMDS relay instead of a GitHub OIDC service principal. A
@@ -65,7 +60,7 @@ uv run pytest tests/unit/test_imds_relay.py -vv
 ```
 
 The router and bridge are adapted from
-[openivm/ivm-bench](https://github.com/openivm/ivm-bench/tree/935e5f3d189c1a87fb409888cc357f676803581d)
+upstream revision `935e5f3d189c1a87fb409888cc357f676803581d`
 under the MIT License.
 
 ---

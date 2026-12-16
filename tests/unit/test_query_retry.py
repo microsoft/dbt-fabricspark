@@ -9,7 +9,6 @@ import pytest
 from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
 
 from dbt.adapters.contracts.connection import ConnectionState
-from dbt.adapters.fabricspark import FabricSparkAdapter
 from dbt.adapters.fabricspark.catalog_pressure import (
     CatalogBackpressure,
     NamespaceCache,
@@ -26,7 +25,6 @@ from dbt.adapters.fabricspark.delta_receipt import (
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.session import SessionConnection, SessionConnectionWrapper
 from dbt.adapters.fabricspark.session_retry import SessionCancelled, initial_catalog_lookup
-from dbt.adapters.fabricspark.telemetry import capture_adapter_spans
 from dbt.graph.thread_pool import DbtThreadPool
 
 from .utils import profile_from_dict
@@ -650,53 +648,27 @@ def test_unreadable_history_fails_after_bounded_jittered_probes(session):
 
 
 def test_cancellation_during_probe_backoff_does_not_rerun(session):
-    spans = []
     session.verify.side_effect = OSError("history timed out")
     session.spark.sql.side_effect = [_spark_failure(POST_COMMIT)]
     session.handle._fail_fast_cancelled.wait = mock.Mock(
         side_effect=lambda _: session.handle._fail_fast_cancelled.set() or True
     )
-    with capture_adapter_spans(spans.append, {}), pytest.raises(SessionCancelled):
+    with pytest.raises(SessionCancelled):
         session.manager.add_query(CTAS.format(option=RECEIPT_OPTION), auto_begin=False)
     session.spark.sql.assert_called_once_with(TAGGED)
     session.verify.assert_called_once_with("first")
-    assert [span["status"] for span in spans if span["operation"] == "adapter.retry_wait"] == [
-        "cancelled"
-    ]
 
 
 def test_session_cancellation_interrupts_statement_backoff(session):
-    spans = []
     session.spark.sql.side_effect = _spark_failure(POST_COMMIT, "statement timed out")
     session.handle._fail_fast_cancelled.wait = mock.Mock(
         side_effect=lambda _: session.handle.mark_fail_fast_cancelled() or True
     )
-    with capture_adapter_spans(spans.append, {}), pytest.raises(SessionCancelled):
+    with pytest.raises(SessionCancelled):
         session.manager.add_query("select 1", auto_begin=False)
 
     session.handle._fail_fast_cancelled.wait.assert_called_once()
     session.spark.sql.assert_called_once_with("select 1")
-    assert [span["status"] for span in spans if span["operation"] == "adapter.retry_wait"] == [
-        "cancelled"
-    ]
-
-
-def test_cancelled_query_hash_keeps_cancellation_across_manager_and_adapter(session):
-    session.handle.mark_fail_fast_cancelled()
-    spans = []
-    adapter = mock.Mock(spec=FabricSparkAdapter)
-    adapter.execute.side_effect = lambda sql, auto_begin, fetch: session.manager.add_query(
-        sql, auto_begin=auto_begin
-    )
-
-    with capture_adapter_spans(spans.append, {}), pytest.raises(SessionCancelled):
-        FabricSparkAdapter.get_materialized_view_query_hash(adapter, "target")
-
-    assert [(span["operation"], span["status"]) for span in spans] == [
-        ("adapter.session_dispatch", "cancelled"),
-        ("adapter.query_hash", "cancelled"),
-    ]
-    session.spark.sql.assert_not_called()
 
 
 def test_statement_retry_opt_out_skips_tagged_replacement_recovery(session):

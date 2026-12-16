@@ -47,7 +47,6 @@ from dbt.adapters.fabricspark.livysession import (
 from dbt.adapters.fabricspark.message_retry import MessageRetryPolicy
 from dbt.adapters.fabricspark.relation import FabricSparkRelation
 from dbt.adapters.fabricspark.session_retry import SessionCancelled, initial_catalog_lookup
-from dbt.adapters.fabricspark.telemetry import adapter_span, measure_adapter_phase
 from dbt.adapters.sql import SQLConnectionManager
 
 logger = AdapterLogger("Microsoft Fabric-Spark")
@@ -269,7 +268,6 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                 )
 
     @classmethod
-    @measure_adapter_phase("adapter.connection", work_class="lifecycle")
     def open(cls, connection: Connection) -> Connection:
         if connection.state == ConnectionState.OPEN:
             logger.debug("Connection is already open, skipping open.")
@@ -353,8 +351,7 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                         f"({i} of {creds.connect_retries})"
                     )
                     logger.warning(msg)
-                    with adapter_span("adapter.retry_wait", work_class="wait"):
-                        time.sleep(creds.connect_timeout)
+                    time.sleep(creds.connect_timeout)
                 elif creds.retry_all and creds.connect_retries > 0:
                     msg = (
                         f"Warning: {str(exc) or 'No message'}, "
@@ -364,8 +361,7 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                         f"({i} of {creds.connect_retries})"
                     )
                     logger.warning(msg)
-                    with adapter_span("adapter.retry_wait", work_class="wait"):
-                        time.sleep(creds.connect_timeout)
+                    time.sleep(creds.connect_timeout)
                 else:
                     if creds.method == FabricSparkConnectionMethod.SESSION:
                         raise FailedToConnectError(
@@ -708,8 +704,7 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                     if is_session:
                         cursor.handle.wait_for_retry(delay)
                     else:
-                        with adapter_span("adapter.retry_wait", work_class="wait"):
-                            time.sleep(delay)
+                        time.sleep(delay)
                     attempt += 1
             raise last_error
 

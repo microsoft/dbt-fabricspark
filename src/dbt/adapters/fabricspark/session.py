@@ -25,7 +25,6 @@ from dbt.adapters.fabricspark.credentials import (
 )
 from dbt.adapters.fabricspark.delta_receipt import DeltaReceipt, StaleCatalog, UnverifiedDeltaWrite
 from dbt.adapters.fabricspark.session_retry import SessionCancelled
-from dbt.adapters.fabricspark.telemetry import adapter_span, measure_adapter_phase
 
 if TYPE_CHECKING:
     from pyspark.sql import DataFrame, Row
@@ -160,7 +159,6 @@ class SessionCursor:
         return False
 
     @property
-    @measure_adapter_phase("adapter.session_result_schema")
     def description(
         self,
     ) -> Sequence[
@@ -211,7 +209,6 @@ class SessionCursor:
             for name, value in previous_properties.items():
                 spark_context.setLocalProperty(name, value)
 
-    @measure_adapter_phase("adapter.session_dispatch", work_class="lifecycle")
     def execute(self, sql: str, *parameters: Any) -> None:
         self._connection.require_not_cancelled()
         if parameters:
@@ -225,14 +222,11 @@ class SessionCursor:
         try:
             with self._job_group():
                 self._connection.require_not_cancelled()
-                with adapter_span(
-                    "adapter.sql", work_class="lifecycle", spark_job_group_id=self._job_group_id
-                ):
-                    try:
-                        self._df = self._spark_session.sql(sql)
-                    except Exception:
-                        self._connection.require_not_cancelled()
-                        raise
+                try:
+                    self._df = self._spark_session.sql(sql)
+                except Exception:
+                    self._connection.require_not_cancelled()
+                    raise
         except self._analysis_error as exc:
             raise DbtRuntimeError(str(exc)) from exc
 
@@ -271,22 +265,16 @@ class SessionCursor:
         except self._analysis_error as exc:
             raise DbtRuntimeError(str(exc)) from exc
 
-    @measure_adapter_phase("adapter.session_fetch_dispatch", work_class="lifecycle")
     def fetchall(self) -> Optional[list[Row]]:
         self._connection.require_not_cancelled()
         if self._rows is None and self._df is not None:
             with self._job_group():
                 self._connection.require_not_cancelled()
-                with adapter_span(
-                    "adapter.collect",
-                    work_class="lifecycle",
-                    spark_job_group_id=self._job_group_id,
-                ):
-                    try:
-                        self._rows = self._df.collect()
-                    except Exception:
-                        self._connection.require_not_cancelled()
-                        raise
+                try:
+                    self._rows = self._df.collect()
+                except Exception:
+                    self._connection.require_not_cancelled()
+                    raise
         return self._rows
 
     def fetchmany(self, size: Optional[int] = None) -> Optional[list[Row]]:
@@ -306,34 +294,9 @@ class SessionCursor:
         return row
 
 
-class _OpenIVMSessionCapabilities:
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.tokens: frozenset[str] | None = None
-
-
 class SessionConnection:
-    _openivm_capabilities: WeakKeyDictionary[Any, _OpenIVMSessionCapabilities] = (
-        WeakKeyDictionary()
-    )
-    _capability_lock = threading.Lock()
     _context_cancel_events: WeakKeyDictionary[Any, WeakSet[threading.Event]] = WeakKeyDictionary()
     _context_cancel_lock = threading.Lock()
-
-    def supports_openivm_capability(
-        self, capability: str, discover: Callable[[], frozenset[str]]
-    ) -> bool:
-        self.require_not_cancelled()
-        session = self._spark_session
-        with self._capability_lock:
-            cached = self._openivm_capabilities.get(session)
-            if cached is None:
-                cached = self._openivm_capabilities[session] = _OpenIVMSessionCapabilities()
-        with cached.lock:
-            self.require_not_cancelled()
-            if cached.tokens is None:
-                cached.tokens = discover()
-            return capability in cached.tokens
 
     def __init__(self, *, spark_config: dict[str, Any]) -> None:
         self._fail_fast_cancelled = threading.Event()
@@ -367,9 +330,8 @@ class SessionConnection:
             raise SessionCancelled("Spark session was cancelled because another dbt node failed")
 
     def wait_for_retry(self, delay: float) -> None:
-        with adapter_span("adapter.retry_wait", work_class="wait"):
-            if self._fail_fast_cancelled.wait(delay):
-                self.require_not_cancelled()
+        if self._fail_fast_cancelled.wait(delay):
+            self.require_not_cancelled()
 
     def cursor(self) -> SessionCursor:
         return SessionCursor(self)

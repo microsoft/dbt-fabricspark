@@ -60,6 +60,10 @@ TABLE_OR_VIEW_NOT_FOUND_MESSAGES = (
     "Table or view not found",
     "NoSuchTableException",
 )
+DBT_ERROR_PREFIX = r"(?:(?:Runtime|Database) Error\s+)*"
+TABLE_OR_VIEW_NOT_FOUND_ERROR = re.compile(
+    DBT_ERROR_PREFIX + "(?:" + "|".join(map(re.escape, TABLE_OR_VIEW_NOT_FOUND_MESSAGES)) + ")"
+)
 
 SKIP_OPTIMIZE_ENV_VAR = "DBT_FABRICSPARK_SKIP_OPTIMIZE"
 SCHEMA_EVOLUTION_CONF = "spark.databricks.delta.schema.autoMerge.enabled"
@@ -195,9 +199,16 @@ class FabricSparkAdapter(SQLAdapter):
 
     @available
     def get_materialized_view_query_hash(
-        self, relation: BaseRelation, allow_missing_delta: bool = False
+        self,
+        relation: BaseRelation,
+        allow_missing_delta: bool = False,
+        allow_missing_relation: bool = False,
     ) -> Optional[str]:
-        """Read the target hash, allowing explicit rebuild of a missing Delta target."""
+        """Read the target hash, allowing explicit rebuild of a missing Delta target.
+
+        With ``allow_missing_relation``, a target that no longer exists is evicted from
+        the relation cache and has no hash.
+        """
         try:
             _, result = self.execute(
                 f"SHOW TBLPROPERTIES {relation} ('dbt.fabricspark.materialized_view.query_hash')",
@@ -205,10 +216,15 @@ class FabricSparkAdapter(SQLAdapter):
                 fetch=True,
             )
         except DbtRuntimeError as exc:
-            missing_delta = re.match(
-                r"(?:(?:Runtime|Database) Error\s+)*\[DELTA_PATH_DOES_NOT_EXIST\]",
-                str(exc).lstrip(),
-            )
+            message = str(exc).lstrip()
+            if allow_missing_relation and TABLE_OR_VIEW_NOT_FOUND_ERROR.match(message):
+                logger.warning(
+                    f"Materialized view {relation} was dropped after dbt listed it earlier "
+                    "in this run; creating it."
+                )
+                self.cache_dropped(relation)
+                return None
+            missing_delta = re.match(DBT_ERROR_PREFIX + r"\[DELTA_PATH_DOES_NOT_EXIST\]", message)
             if not allow_missing_delta or missing_delta is None:
                 raise
             logger.warning(

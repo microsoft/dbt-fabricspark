@@ -83,16 +83,24 @@
   {{ run_hooks(pre_hooks, inside_transaction=False) }}
   {{ run_hooks(pre_hooks, inside_transaction=True) }}
 
+  {% if existing_relation is not none %}
+    {% set existing_hash = adapter.get_materialized_view_query_hash(
+      target_relation,
+      allow_missing_delta=(on_query_change == 'rebuild'),
+      allow_missing_relation=true
+    ) %}
+    {# The hash read evicts a cached relation that was dropped after dbt listed it. #}
+    {% if existing_hash is none %}
+      {% set existing_relation = load_cached_relation(target_relation) %}
+    {% endif %}
+  {% endif %}
   {% if existing_relation is none %}
     {% call statement('ensure_materialized_view') %}
       {{ create_sql | replace('CREATE MATERIALIZED VIEW', 'CREATE MATERIALIZED VIEW IF NOT EXISTS') }}
     {% endcall %}
+    {% set existing_hash = adapter.get_materialized_view_query_hash(target_relation) %}
   {% endif %}
 
-  {% set existing_hash = adapter.get_materialized_view_query_hash(
-    target_relation,
-    allow_missing_delta=(existing_relation is not none and on_query_change == 'rebuild')
-  ) %}
   {% if existing_hash != query_hash %}
     {% if on_query_change == 'fail' %}
       {{ exceptions.raise_compiler_error(

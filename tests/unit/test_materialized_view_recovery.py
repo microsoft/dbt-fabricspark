@@ -15,6 +15,9 @@ MACRO = (
     / "src/dbt/include/fabricspark/macros/materializations/materialized_view.sql"
 )
 MISSING_DELTA = "[DELTA_PATH_DOES_NOT_EXIST] /warehouse/mv_example is not a Delta table"
+MISSING_RELATION = (
+    "[TABLE_OR_VIEW_NOT_FOUND] The table or view `analytics`.`dbo`.`mv_example` cannot be found."
+)
 
 
 def _materialize(*, error=None, stored_hash=QUERY_HASH, policy="rebuild", exists=True):
@@ -34,6 +37,8 @@ def _materialize(*, error=None, stored_hash=QUERY_HASH, policy="rebuild", exists
             adapter, target, **kwargs
         )
     )
+    cache = {"relation": relation if exists else None}
+    adapter.cache_dropped.side_effect = lambda dropped: cache.update(relation=None)
     config = MagicMock()
     config.get.side_effect = lambda key, default=None: {"on_query_change": policy}.get(
         key, default
@@ -66,7 +71,7 @@ def _materialize(*, error=None, stored_hash=QUERY_HASH, policy="rebuild", exists
         "compiled_code": "select id from source_events",
         "local_md5": lambda code: QUERY_HASH,
         "this": relation,
-        "load_cached_relation": lambda target: relation if exists else None,
+        "load_cached_relation": lambda target: cache["relation"],
         "ensure_database_exists": MagicMock(),
         "run_hooks": lambda *args, **kwargs: "",
         "pre_hooks": [],
@@ -116,13 +121,44 @@ def test_missing_delta_requires_existing_target_and_explicit_rebuild(policy, exi
     assert len(statements) == (0 if exists else 1)
 
 
+@pytest.mark.parametrize("policy", ["fail", "rebuild"])
+@pytest.mark.parametrize(
+    "message", [MISSING_RELATION, "Table or view not found: dbo.mv_example; line 1 pos 16"]
+)
+def test_dropped_cached_target_is_created(policy, message):
+    adapter, relation, statements, run = _materialize(policy=policy)
+    adapter.execute.side_effect = [
+        DbtRuntimeError(str(DbtRuntimeError(message))),
+        adapter.execute.return_value,
+    ]
+    with patch("dbt.adapters.fabricspark.impl.logger") as logger:
+        run()
+    logger.warning.assert_called_once()
+    assert str(relation) in logger.warning.call_args.args[0]
+    adapter.cache_dropped.assert_called_once_with(relation)
+    adapter.drop_relation.assert_not_called()
+    assert len(statements) == 2
+    assert statements[0].startswith("CREATE MATERIALIZED VIEW IF NOT EXISTS ")
+    assert statements[1] == "REFRESH MATERIALIZED VIEW `analytics`.`dbo`.`mv_example`"
+
+
+def test_missing_relation_after_create_still_raises():
+    error = DbtRuntimeError(MISSING_RELATION)
+    adapter, _, statements, run = _materialize(error=error, exists=False)
+    with pytest.raises(DbtRuntimeError) as raised:
+        run()
+    assert raised.value is error
+    adapter.cache_dropped.assert_not_called()
+    assert len(statements) == 1
+
+
 @pytest.mark.parametrize(
     "message",
     [
         "[PERMISSION_DENIED] access denied",
         "[PERMISSION_DENIED] diagnostic mentions [DELTA_PATH_DOES_NOT_EXIST]",
+        "[PERMISSION_DENIED] diagnostic mentions [TABLE_OR_VIEW_NOT_FOUND]",
         "[SPARK_JOB_CANCELLED] job cancelled",
-        "[TABLE_OR_VIEW_NOT_FOUND] target missing",
         "BlobStorageException: Status code 503 ServerBusy",
         "UnknownHostException: Temporary failure in name resolution",
     ],
@@ -133,6 +169,7 @@ def test_unrelated_errors_are_not_recovered(message):
     with pytest.raises(DbtRuntimeError) as raised:
         run()
     assert raised.value is error
+    adapter.cache_dropped.assert_not_called()
     adapter.drop_relation.assert_not_called()
     assert statements == []
 

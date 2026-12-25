@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from concurrent.futures import Future
@@ -64,6 +65,22 @@ DBT_ERROR_PREFIX = r"(?:(?:Runtime|Database) Error\s+)*"
 TABLE_OR_VIEW_NOT_FOUND_ERROR = re.compile(
     DBT_ERROR_PREFIX + "(?:" + "|".join(map(re.escape, TABLE_OR_VIEW_NOT_FOUND_MESSAGES)) + ")"
 )
+UNREADABLE_SEED_TABLE_MESSAGES = TABLE_OR_VIEW_NOT_FOUND_MESSAGES + (
+    "[DELTA_METADATA_ABSENT_EXISTING_CATALOG_TABLE]",
+    "[DELTA_PATH_DOES_NOT_EXIST]",
+    "[DELTA_MISSING_DELTA_TABLE]",
+    "[DELTA_TABLE_NOT_FOUND]",
+)
+SPARK_TYPE_ALIASES = {
+    "integer": "int",
+    "long": "bigint",
+    "short": "smallint",
+    "byte": "tinyint",
+    "real": "float",
+    "timestamp_ltz": "timestamp",
+}
+DECIMAL_TYPE = re.compile(r"(?:decimal|dec|numeric)(?:\((\d+)(?:,(\d+))?\))?")
+CHARACTER_TYPE = re.compile(r"(?:var)?char\(\d+\)")
 
 SKIP_OPTIMIZE_ENV_VAR = "DBT_FABRICSPARK_SKIP_OPTIMIZE"
 SCHEMA_EVOLUTION_CONF = "spark.databricks.delta.schema.autoMerge.enabled"
@@ -90,6 +107,28 @@ def _as_bool(value: Any, default: Optional[bool]) -> Optional[bool]:
             return False
         return default
     return bool(value)
+
+
+def _canonical_type(data_type: str) -> str:
+    compact = re.sub(r"\s*([(),:<>])\s*", r"\1", data_type.strip().lower())
+    decimal = DECIMAL_TYPE.fullmatch(compact)
+    if decimal:
+        return f"decimal({decimal[1] or 10},{decimal[2] or 0})"
+    return SPARK_TYPE_ALIASES.get(compact, compact)
+
+
+def _same_type(existing: str, desired: str) -> bool:
+    existing, desired = _canonical_type(existing), _canonical_type(desired)
+    # Fabric stores char(n) and varchar(n) columns as plain strings.
+    return existing == desired or (
+        existing == "string" and bool(CHARACTER_TYPE.fullmatch(desired))
+    )
+
+
+def _name_list(value: Any) -> List[str]:
+    if isinstance(value, str):
+        value = json.loads(value) if value.startswith("[") else [value]
+    return [str(name).strip().strip("`").lower() for name in value or []]
 
 
 @dataclass
@@ -372,6 +411,63 @@ class FabricSparkAdapter(SQLAdapter):
             table_name=table_name,
             num_partitions=num_partitions,
         )
+
+    @available
+    def get_seed_recreate_reason(
+        self,
+        relation: BaseRelation,
+        column_names: List[str],
+        column_types: List[str],
+        partition_by: Optional[Union[List[str], str]] = None,
+        clustered_by: Optional[Union[List[str], str]] = None,
+        buckets: Optional[int] = None,
+        file_format: Optional[str] = None,
+        location: Optional[str] = None,
+    ) -> Optional[str]:
+        """Return why an existing seed table must be recreated, or None to reload it in place.
+
+        Only a Delta table whose columns, partitioning, clustering and location
+        already match the seed keeps its identity; a table whose metadata cannot
+        be read, such as a catalog entry without a Delta log, is recreated.
+        """
+        if file_format not in (None, "delta") or buckets is not None:
+            return "it is not configured as an unbucketed Delta table"
+        try:
+            _, details = self.execute(f"describe detail {relation}", auto_begin=False, fetch=True)
+            detail = dict(zip(details.column_names, details.rows[0]))
+            if str(detail.get("format")).lower() != "delta":
+                return "it is not a Delta table"
+            described = self.execute_macro(
+                GET_COLUMNS_IN_RELATION_RAW_MACRO_NAME, kwargs={"relation": relation}
+            )
+        except SessionCancelled:
+            raise
+        except DbtRuntimeError as exc:
+            message = str(exc)
+            marker = next((m for m in UNREADABLE_SEED_TABLE_MESSAGES if m in message), None)
+            if marker is None:
+                raise
+            return f"its metadata could not be read ({marker})"
+
+        columns = self.parse_describe_extended(relation, described)
+        if [column.name for column in columns] != list(column_names) or not all(
+            _same_type(column.dtype, desired) for column, desired in zip(columns, column_types)
+        ):
+            return "its columns changed"
+        if _name_list(detail.get("partitionColumns")) != _name_list(partition_by):
+            return "its partitioning changed"
+        if _name_list(detail.get("clusteringColumns")) != _name_list(clustered_by):
+            return "its clustering changed"
+        table_type = next(
+            (row["data_type"] for row in reversed(list(described)) if row["col_name"] == "Type"),
+            None,
+        )
+        if location is None:
+            if str(table_type).upper() == "EXTERNAL":
+                return "its location changed"
+        elif str(detail.get("location") or "").rstrip("/") != location.rstrip("/"):
+            return "its location changed"
+        return None
 
     @available
     def is_local_mode(self) -> bool:

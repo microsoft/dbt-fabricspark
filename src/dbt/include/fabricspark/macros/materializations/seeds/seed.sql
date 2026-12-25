@@ -81,11 +81,48 @@
 
 
 {% macro fabricspark__reset_csv_table(model, full_refresh, old_relation, agate_table) %}
+    {% if old_relation and not full_refresh %}
+        {% set location_root = config.get('location_root') %}
+        {% set recreate_reason = adapter.get_seed_recreate_reason(
+            old_relation,
+            agate_table.column_names,
+            fabricspark__seed_column_types(model, agate_table),
+            partition_by=config.get('partition_by'),
+            clustered_by=config.get('clustered_by'),
+            buckets=config.get('buckets'),
+            file_format=config.get('file_format'),
+            location=none if location_root is none else location_root ~ '/' ~ model['alias'],
+        ) %}
+        {% if recreate_reason is none %}
+            {#-- DELETE rather than TRUNCATE, which open-source Delta Lake does not support --#}
+            {% set sql %}delete from {{ old_relation.render() }}{% endset %}
+            {% call statement('reset_csv_table', auto_begin=False) -%}
+                {{ sql }}
+            {%- endcall %}
+            {% if config.persist_relation_docs() %}
+                {% call statement('reset_csv_table_comment', auto_begin=False) -%}
+                    comment on table {{ old_relation.render() }} is '{{ model.description | replace("'", "\\'") }}'
+                {%- endcall %}
+            {% endif %}
+            {{ return(sql) }}
+        {% endif %}
+        {{ log("Recreating seed " ~ old_relation.render() ~ " because " ~ recreate_reason, info=True) }}
+    {% endif %}
     {% if old_relation %}
         {{ adapter.drop_relation(old_relation) }}
     {% endif %}
     {% set sql = create_csv_table(model, agate_table) %}
     {{ return(sql) }}
+{% endmacro %}
+
+{% macro fabricspark__seed_column_types(model, agate_table) %}
+  {% set column_override = model['config'].get('column_types', {}) %}
+  {% set column_types = [] %}
+  {% for col_name in agate_table.column_names %}
+      {% set inferred_type = adapter.convert_type(agate_table, loop.index0) %}
+      {% do column_types.append(column_override.get(col_name, inferred_type)) %}
+  {% endfor %}
+  {{ return(column_types) }}
 {% endmacro %}
 
 {% macro calc_batch_size(num_columns) %}
@@ -123,13 +160,7 @@
   livy/odbc are unaffected and keep using the batched INSERT path.
 #}
 {% macro fabricspark__load_csv_rows_session(model, agate_table) %}
-  {% set column_override = model['config'].get('column_types', {}) %}
-  {% set column_types = [] %}
-  {% for col_name in agate_table.column_names %}
-      {% set inferred_type = adapter.convert_type(agate_table, loop.index0) %}
-      {% do column_types.append(column_override.get(col_name, inferred_type)) %}
-  {% endfor %}
-
+  {% set column_types = fabricspark__seed_column_types(model, agate_table) %}
   {% set max_partitions = fabricspark__get_session_seed_max_partitions() %}
   {% do adapter.load_seed_rows_session(this.render(), agate_table, column_types, max_partitions) %}
 

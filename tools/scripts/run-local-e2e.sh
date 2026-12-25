@@ -108,6 +108,14 @@ cat > "${JAFFLE_SHOP_DIR}/macros/local_overrides.sql" <<'MACROEOF'
   {%- endcall -%}
 {%- endmacro %}
 
+{% macro assert_seed_reloaded_in_place(database_name) -%}
+  {%- set history = run_query("describe history " ~ database_name ~ ".raw_customers") -%}
+  {%- set operations = history.columns["operation"].values() | list -%}
+  {%- if operations | select("equalto", "CREATE TABLE") | list | length != 1 or "DELETE" not in operations -%}
+    {{ exceptions.raise_compiler_error("raw_customers was not reloaded in place: " ~ operations | join(", ")) }}
+  {%- endif -%}
+{%- endmacro %}
+
 {% macro insert_e2e_source_rows(database_name) -%}
   {%- call statement('insert_e2e_orders') -%}
     insert into {{ database_name }}.raw_orders (id, user_id, order_date, status)
@@ -174,6 +182,10 @@ dbt run-operation reset_e2e_database \
     --target "${TARGET}"
 dbt clean --target "${TARGET}"
 dbt seed --target "${TARGET}" --full-refresh
+dbt seed --target "${TARGET}"
+dbt run-operation assert_seed_reloaded_in_place \
+    --args "{database_name: ${E2E_DATABASE}}" \
+    --target "${TARGET}"
 dbt run --target "${TARGET}"
 dbt test --exclude tag:merge_options --target "${TARGET}"
 

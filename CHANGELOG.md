@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.13.19
+
+### Bug Fixes
+
+- `dbt seed` reloads an existing Delta seed table in place instead of dropping and recreating it,
+  matching dbt-core's default seed semantics. The rows are replaced with `DELETE` and an insert
+  for every connection method, so the table keeps its identity, Delta history, grants and change
+  data feed, and consumers that track it keep working. `--full-refresh`, a change to the seed's
+  columns, column types, partitioning, clustering or location, and a table whose Delta metadata
+  cannot be read still recreate the table.
+
 ## v1.13.18
 
 ### Bug Fixes

@@ -26,6 +26,7 @@ seeds:
   jaffle_shop:
     +database: dbt_jaffle_shop_seed
     +schema: dbt_jaffle_shop_seed
+    +file_format: delta
     +docs:
       show: false
 

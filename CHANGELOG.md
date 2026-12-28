@@ -11,6 +11,13 @@
   columns, column types, partitioning, clustering or location, and a table whose Delta metadata
   cannot be read still recreate the table.
 
+### Improvements
+
+- Experimental `streaming_table` models check the submitted run less often while it is in progress.
+  The wait between `SHOW STREAMING TABLES` polls starts at `poll_statement_wait` and doubles after
+  each poll, up to 5 seconds, so long runs issue far fewer Spark SQL statements. `statement_timeout`,
+  the transient metadata retries and the run checks are unchanged.
+
 ## v1.13.18
 
 ### Bug Fixes

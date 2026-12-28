@@ -232,12 +232,51 @@ def test_stopping_is_polled_again_until_stopped(stopping_active):
 class _Clock:
     def __init__(self):
         self.now = 0.0
+        self.sleeps = []
 
     def monotonic(self):
         return self.now
 
     def sleep(self, seconds):
+        self.sleeps.append(seconds)
         self.now += seconds
+
+
+@pytest.mark.parametrize(
+    ("stops_at", "polls"),
+    [
+        (1.0, [0.0, 0.5, 1.5]),
+        (60.0, [0.0, 0.5, 1.5, 3.5, 7.5, *(12.5 + 5.0 * i for i in range(11))]),
+    ],
+)
+def test_in_progress_polls_back_off_to_the_cap(stops_at, polls):
+    clock = _Clock()
+    seen = []
+
+    def show(adapter, handle, sql):
+        seen.append(clock.now)
+        if clock.now < stops_at:
+            return None, _metadata()
+        return None, _metadata(status="stopped", is_active=False)
+
+    with (
+        patch("dbt.adapters.fabricspark.experimental._check_connection"),
+        patch("dbt.adapters.fabricspark.experimental.time.monotonic", clock.monotonic),
+        patch("dbt.adapters.fabricspark.experimental.time.sleep", clock.sleep),
+        patch("dbt.adapters.fabricspark.experimental._execute", side_effect=show),
+    ):
+        result = _await_streaming_table(
+            MagicMock(),
+            "`insights_raw`.`dbo`",
+            "`insights_raw`.`dbo`.`st_migration_events`",
+            "st_migration_events",
+            _metadata(),
+            (MagicMock(), MagicMock(), MagicMock()),
+            3600,
+            0.5,
+        )
+    assert result["status"] == "stopped"
+    assert seen == polls
 
 
 def test_repeated_stopping_is_bounded_by_statement_timeout():
@@ -262,7 +301,8 @@ def test_repeated_stopping_is_bounded_by_statement_timeout():
             1,
             0.25,
         )
-    assert execute.call_count == 4
+    assert execute.call_count == 3
+    assert clock.sleeps == [0.25, 0.5, 0.25]
     assert clock.now == 1.0
 
 

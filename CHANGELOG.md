@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.13.18
+
+### Bug Fixes
+
+- Experimental `materialized_view` models no longer fail when the materialized view was dropped
+  after dbt cached relations at the start of the run, for example by a concurrent job or a
+  cascading drop of an upstream materialized view. The adapter evicts the stale relation from
+  dbt's relation cache, logs a warning and creates the materialized view in the same run. Other
+  errors reading the stored query hash still fail the model.
+
 ## v1.13.17
 
 ### Bug Fixes

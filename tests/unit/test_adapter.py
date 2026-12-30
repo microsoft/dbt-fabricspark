@@ -349,6 +349,114 @@ class TestSparkAdapter(unittest.TestCase):
                     max_partitions=8,
                 )
 
+    def _seed_recreate_reason(
+        self, detail=None, columns=None, table_type="MANAGED", failure=None, **seed
+    ):
+        import agate
+
+        detail = {
+            "format": "delta",
+            "location": "abfss://ws@onelake/lh/Tables/seed",
+            "partitionColumns": '["id"]',
+            "clusteringColumns": "[]",
+            **(detail or {}),
+        }
+        described = [
+            *(columns or [("id", "bigint"), ("amount", "decimal(10,2)"), ("code", "string")]),
+            ("# Partition Information", ""),
+            ("# col_name", "data_type"),
+            ("id", "bigint"),
+            ("", ""),
+            ("# Detailed Table Information", ""),
+            ("Type", table_type),
+        ]
+        seed = {
+            "column_names": ("id", "amount", "code"),
+            "column_types": ["BIGINT", "numeric(10, 2)", "varchar(5)"],
+            "partition_by": "ID",
+            **seed,
+        }
+        adapter = FabricSparkAdapter(self._get_target_session(self.project_cfg), self.mp_context)
+        relation = FabricSparkRelation.create(schema="silver", identifier="seed")
+        with (
+            mock.patch.object(
+                adapter,
+                "execute",
+                side_effect=failure,
+                return_value=(
+                    None,
+                    agate.Table(
+                        [tuple(detail.values())],
+                        column_names=list(detail),
+                        column_types=[agate.Text()] * len(detail),
+                    ),
+                ),
+            ),
+            mock.patch.object(
+                adapter,
+                "execute_macro",
+                return_value=agate.Table(
+                    [(name, dtype, None) for name, dtype in described],
+                    column_names=["col_name", "data_type", "comment"],
+                    column_types=[agate.Text()] * 3,
+                ),
+            ),
+        ):
+            return adapter.get_seed_recreate_reason(relation, **seed)
+
+    def test_seed_with_unchanged_layout_is_reloaded_in_place(self):
+        self.assertIsNone(self._seed_recreate_reason())
+        self.assertIsNone(
+            self._seed_recreate_reason(
+                detail={"location": "abfss://ws@onelake/lh/Files/seeds/seed/"},
+                table_type="EXTERNAL",
+                location="abfss://ws@onelake/lh/Files/seeds/seed",
+            )
+        )
+
+    def test_seed_with_changed_layout_is_recreated(self):
+        cases = {
+            "its columns changed": [
+                {"column_names": ("id", "amount", "label")},
+                {"column_types": ["bigint", "double", "string"]},
+                {"columns": [("id", "bigint"), ("code", "string"), ("amount", "decimal(10,2)")]},
+                {
+                    "columns": [
+                        ("id", "bigint"),
+                        ("amount", "decimal(10,2)"),
+                        ("code", "varchar(9)"),
+                    ]
+                },
+            ],
+            "its partitioning changed": [{"partition_by": None}],
+            "its clustering changed": [{"clustered_by": ["code"]}],
+            "its location changed": [
+                {"table_type": "EXTERNAL"},
+                {"location": "abfss://ws@onelake/lh/Files/seeds/seed"},
+            ],
+            "it is not a Delta table": [{"detail": {"format": "parquet"}}],
+            "it is not configured as an unbucketed Delta table": [
+                {"file_format": "parquet"},
+                {"buckets": 4},
+            ],
+        }
+        for reason, variants in cases.items():
+            for variant in variants:
+                with self.subTest(reason=reason, variant=variant):
+                    self.assertEqual(self._seed_recreate_reason(**variant), reason)
+
+    def test_seed_with_unreadable_metadata_is_recreated(self):
+        for code in ("TABLE_OR_VIEW_NOT_FOUND", "DELTA_METADATA_ABSENT_EXISTING_CATALOG_TABLE"):
+            with self.subTest(code=code):
+                failure = DbtRuntimeError(f"Error while executing query: [{code}] seed")
+                self.assertEqual(
+                    self._seed_recreate_reason(failure=failure),
+                    f"its metadata could not be read ([{code}])",
+                )
+        for failure in (DbtRuntimeError("[INSUFFICIENT_PERMISSIONS]"), SessionCancelled("stop")):
+            with self.subTest(failure=repr(failure)), self.assertRaises(type(failure)):
+                self._seed_recreate_reason(failure=failure)
+
     def test_parse_relation(self):
         self.maxDiff = None
         rel_type = FabricSparkRelation.get_relation_type.Table

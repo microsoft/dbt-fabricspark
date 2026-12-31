@@ -4,6 +4,8 @@
 
 ### Bug Fixes
 
+- Bound strings and seed values now preserve quotes, backslashes and newlines literally.
+
 - Experimental `materialized_view` models no longer fail when the materialized view was dropped
   after dbt cached relations at the start of the run, for example by a concurrent job or a
   cascading drop of an upstream materialized view. The adapter evicts the stale relation from

@@ -9,9 +9,10 @@ _SEED_V1 = """id,name
 """
 
 _SEED_V2 = """id,name
-2,beta
-3,gamma
-4,delta
+2,O'Brien
+3,end\\
+4,"mixed\\\\'text
+second line"
 """
 
 _PROPERTIES = """
@@ -82,9 +83,9 @@ class TestSeedReloadInPlace:
         assert {"DELETE", "WRITE"} <= {operation for _, operation in history() - loaded}
         rows = project.run_sql(f"select id, name from {relation} order by id", fetch="all")
         assert [(int(id_), name) for id_, name in rows] == [
-            (2, "beta"),
-            (3, "gamma"),
-            (4, "delta"),
+            (2, "O'Brien"),
+            (3, "end\\"),
+            (4, "mixed\\\\'text\nsecond line"),
         ]
         changes = project.run_sql(
             f"select _change_type, id from table_changes('{relation}', {cdf_start})",

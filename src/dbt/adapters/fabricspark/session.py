@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import datetime as dt
 import json
 import logging
 import os
@@ -15,9 +14,9 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, T
 from weakref import WeakKeyDictionary, WeakSet
 
 from dbt_common.exceptions import DbtRuntimeError
-from dbt_common.utils.encoding import DECIMALS
 
 from dbt.adapters.events.logging import AdapterLogger
+from dbt.adapters.fabricspark._sql_utils import session_bindings
 from dbt.adapters.fabricspark.connections import FabricSparkConnectionWrapper
 from dbt.adapters.fabricspark.credentials import (
     DEFAULT_STREAM_STOP_TIMEOUT_SECONDS,
@@ -31,7 +30,6 @@ if TYPE_CHECKING:
     from pyspark.sql.streaming import StreamingQuery
 
 logger = AdapterLogger("Microsoft Fabric-Spark")
-NUMBERS = DECIMALS + (int, float)
 DBT_QUERY_COMMENT_PATTERN = re.compile(r"/\*\s*(\{.*?\})\s*\*/", re.DOTALL)
 SPARK_JOB_GROUP_PROPERTIES = (
     "spark.jobGroup.id",
@@ -233,7 +231,7 @@ class SessionCursor:
     def execute(self, sql: str, *parameters: Any) -> None:
         self._connection.require_not_cancelled()
         if parameters:
-            sql = sql % parameters
+            sql, args = session_bindings(sql, parameters)
 
         self._df = None
         self._rows = None
@@ -243,7 +241,10 @@ class SessionCursor:
         try:
             with self._job_group():
                 self._connection.require_not_cancelled()
-                self._df = self._spark_session.sql(sql)
+                if parameters:
+                    self._df = self._spark_session.sql(sql, args=args)
+                else:
+                    self._df = self._spark_session.sql(sql)
         except self._analysis_error as exc:
             raise DbtRuntimeError(str(exc)) from exc
 
@@ -565,10 +566,7 @@ class SessionConnectionWrapper(FabricSparkConnectionWrapper):
 
         if self._cursor is None:
             raise DbtRuntimeError("Cursor not available")
-        if bindings is None:
-            self._cursor.execute(sql)
-        else:
-            self._cursor.execute(sql, *(self._fix_binding(binding) for binding in bindings))
+        self._cursor.execute(sql, *(() if bindings is None else bindings))
 
     @property
     def description(
@@ -579,14 +577,3 @@ class SessionConnectionWrapper(FabricSparkConnectionWrapper):
         if self._cursor is None:
             raise DbtRuntimeError("Cursor not available")
         return self._cursor.description
-
-    @classmethod
-    def _fix_binding(cls, value: Any) -> Union[str, float]:
-        if isinstance(value, NUMBERS):
-            return float(value)
-        if isinstance(value, dt.datetime):
-            return f"'{value.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}'"
-        if value is None:
-            return "''"
-        escaped = str(value).replace("'", "\\'")
-        return f"'{escaped}'"

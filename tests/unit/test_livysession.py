@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
+from dbt.adapters.fabricspark._sql_utils import livy_literal
 from dbt.adapters.fabricspark.connections import LivySessionConnectionWrapper
 from dbt.adapters.fabricspark.credentials import FabricSparkCredentials
 from dbt.adapters.fabricspark.livysession import (
@@ -802,58 +803,29 @@ class TestCreateFabricSessionIdleTimeout:
         assert "spark.livy.session.idle.timeout" not in spark_config["conf"]
 
 
-class TestFixBinding:
-    """Tests for LivySessionConnectionWrapper._fix_binding."""
+@pytest.mark.parametrize(
+    "value",
+    [
+        "hello",
+        "O'Brien",
+        "end\\",
+        "\\'a\\\\'b",
+        "a\nb\t\r\0",
+        "café",
+        None,
+        dt.datetime(2024, 1, 15, 10, 30, 45, 123456),
+    ],
+)
+def test_livy_string_binding_preserves_utf8(value):
+    expected = "" if value is None else str(value)
+    if isinstance(value, dt.datetime):
+        expected = "2024-01-15 10:30:45.123"
+    assert livy_literal(value) == f"CAST(X'{expected.encode().hex()}' AS STRING)"
 
-    def test_string_without_quotes(self):
-        """Plain strings are wrapped in single quotes."""
-        assert LivySessionConnectionWrapper._fix_binding("hello") == "'hello'"
 
-    def test_string_with_single_quote(self):
-        """Single quotes inside string values are escaped with a backslash."""
-        result = LivySessionConnectionWrapper._fix_binding("Cote d'Ivoire")
-        assert result == "'Cote d\\'Ivoire'"
-
-    def test_string_with_multiple_single_quotes(self):
-        """Multiple single quotes are all escaped."""
-        result = LivySessionConnectionWrapper._fix_binding("it's a 'test'")
-        assert result == "'it\\'s a \\'test\\''"
-
-    def test_none_returns_empty_string_literal(self):
-        assert LivySessionConnectionWrapper._fix_binding(None) == "''"
-
-    def test_integer(self):
-        assert LivySessionConnectionWrapper._fix_binding(42) == 42.0
-
-    def test_float(self):
-        assert LivySessionConnectionWrapper._fix_binding(3.14) == 3.14
-
-    def test_decimal(self):
-        assert LivySessionConnectionWrapper._fix_binding(Decimal("1.5")) == 1.5
-
-    def test_datetime(self):
-        value = dt.datetime(2024, 1, 15, 10, 30, 45, 123456)
-        result = LivySessionConnectionWrapper._fix_binding(value)
-        assert result == "'2024-01-15 10:30:45.123'"
-
-    def test_seed_insert_with_single_quote_produces_valid_sql(self):
-        """End-to-end check: bindings containing single quotes produce
-        syntactically valid SQL when substituted into an INSERT template."""
-        sql_template = (
-            "insert into db.schema.sample values "
-            "(cast(%s as bigint),cast(%s as string)),(cast(%s as bigint),cast(%s as string))"
-        )
-        raw_bindings = [1.0, "Cote d'Ivoire", 2.0, "Tonga"]
-        bindings = tuple(LivySessionConnectionWrapper._fix_binding(b) for b in raw_bindings)
-        sql = sql_template % bindings
-        # The generated SQL must NOT have an unescaped inner quote that would
-        # break parsing. The value should be: 'Cote d\'Ivoire'
-        assert "Cote d\\'Ivoire" in sql
-        assert sql == (
-            "insert into db.schema.sample values "
-            "(cast(1.0 as bigint),cast('Cote d\\'Ivoire' as string)),"
-            "(cast(2.0 as bigint),cast('Tonga' as string))"
-        )
+@pytest.mark.parametrize("value", [42, 3.14, Decimal("1.5")])
+def test_livy_numeric_binding(value):
+    assert livy_literal(value) == float(value)
 
 
 class TestFetchmany:

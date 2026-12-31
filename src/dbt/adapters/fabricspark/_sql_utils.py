@@ -1,3 +1,38 @@
+import datetime as dt
+from typing import Any
+
+from dbt_common.utils.encoding import DECIMALS
+
+NUMBERS = DECIMALS + (int, float)
+
+
+def _binding_value(value: Any) -> float | bytes:
+    if isinstance(value, NUMBERS):
+        return float(value)
+    if isinstance(value, dt.datetime):
+        value = value.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    # Spark can reparse even native string arguments under escapedStringLiterals.
+    return b"" if value is None else str.encode(str(value), "utf-8")
+
+
+def session_bindings(
+    sql: str, parameters: tuple[Any, ...]
+) -> tuple[str, dict[str, float | bytes]]:
+    args = {f"dbt_{i}": _binding_value(p) for i, p in enumerate(parameters)}
+    markers = tuple(
+        f"CAST(:{key} AS STRING)" if isinstance(value, bytes) else f":{key}"
+        for key, value in args.items()
+    )
+    return sql % markers, args
+
+
+def livy_literal(value: Any) -> float | str:
+    value = _binding_value(value)
+    if isinstance(value, float):
+        return value
+    return f"CAST(X'{value.hex()}' AS STRING)"
+
+
 def _quoted_end(sql: str, index: int) -> int:
     quote = sql[index]
     raw = (

@@ -328,7 +328,7 @@ def test_session_cursor_executes_and_fetches_rows() -> None:
 
     cursor.execute("select %s", 1)
 
-    spark_session.sql.assert_called_once_with("select 1")
+    spark_session.sql.assert_called_once_with("select :dbt_0", args={"dbt_0": 1.0})
     assert cursor.description == [("items", "array<string>", None, None, None, None, False)]
     assert cursor.fetchone() == ("first",)
     assert cursor.fetchmany(1) == [("second",)]
@@ -501,28 +501,24 @@ def test_session_cursor_context_manager_does_not_suppress_errors() -> None:
             raise RuntimeError("boom")
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (Decimal("1.25"), 1.25),
-        (dt.datetime(2026, 8, 23, 19, 52, 55, 414000), "'2026-08-23 19:52:55.414'"),
-        (None, "''"),
-        ("O'Brien", "'O\\'Brien'"),
-    ],
-)
-def test_session_wrapper_fixes_bindings(value, expected) -> None:
-    assert SessionConnectionWrapper._fix_binding(value) == expected
+def test_session_wrapper_passes_values_separately() -> None:
+    spark = MagicMock()
+    wrapper = SessionConnectionWrapper(_make_session_connection(spark)).cursor()
+    text = "O'Brien\\\n\\'end\\"
+    wrapper.execute(
+        "select %s, %s, %s, %s;",
+        [Decimal("1.5"), text, None, dt.datetime(2026, 8, 23, 19, 52, 55, 414123)],
+    )
 
-
-def test_session_wrapper_strips_semicolon_and_passes_bindings() -> None:
-    cursor = MagicMock()
-    handle = MagicMock()
-    handle.cursor.return_value = cursor
-    wrapper = SessionConnectionWrapper(handle).cursor()
-
-    wrapper.execute("select %s, %s;", [Decimal("1.5"), "value"])
-
-    cursor.execute.assert_called_once_with("select %s, %s", 1.5, "'value'")
+    spark.sql.assert_called_once_with(
+        "select :dbt_0, CAST(:dbt_1 AS STRING), CAST(:dbt_2 AS STRING), CAST(:dbt_3 AS STRING)",
+        args={
+            "dbt_0": 1.5,
+            "dbt_1": text.encode(),
+            "dbt_2": b"",
+            "dbt_3": b"2026-08-23 19:52:55.414",
+        },
+    )
 
 
 def test_session_wrapper_cancels_all_active_spark_work() -> None:

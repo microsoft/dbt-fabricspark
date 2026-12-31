@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import atexit
-import datetime as dt
 import hashlib
 import json
 import os
@@ -16,19 +15,17 @@ from typing import Any, Callable, Iterator, Optional
 
 import requests
 from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
-from dbt_common.utils.encoding import DECIMALS
 
 from dbt.adapters.events.logging import AdapterLogger
 from dbt.adapters.exceptions import FailedToConnectError
 from dbt.adapters.fabricspark import livysession as _livy_helpers
 from dbt.adapters.fabricspark._http_utils import parse_retry_after
-from dbt.adapters.fabricspark._sql_utils import strip_block_comments
+from dbt.adapters.fabricspark._sql_utils import livy_literal, strip_block_comments
 from dbt.adapters.fabricspark.credentials import FabricSparkCredentials
 from dbt.adapters.fabricspark.livy_backend import LivyBackend, coerce_time_columns
 from dbt.adapters.fabricspark.shortcuts import ShortcutClient, create_and_prune_shortcuts
 
 logger = AdapterLogger("Microsoft Fabric-Spark")
-NUMBERS = DECIMALS + (int, float)
 
 # HC sessions whose state transitions through these values have not yet
 # produced sessionId/replId; keep polling until state leaves the set.
@@ -887,8 +884,8 @@ class HighConcurrencyCursor:
         return strip_block_comments(sql)
 
     def execute(self, sql: str, *parameters: Any) -> None:
-        if len(parameters) > 0:
-            sql = sql % parameters
+        if parameters:
+            sql = sql % tuple(livy_literal(p) for p in parameters)
         self._fetch_index = 0
 
         code = self._strip_block_comments(sql)
@@ -1108,27 +1105,11 @@ class HighConcurrencyConnectionWrapper(object):
     def execute(self, sql, bindings=None):
         if sql.strip().endswith(";"):
             sql = sql.strip()[:-1]
-        if bindings is None:
-            self._cursor.execute(sql)
-        else:
-            bindings = [self._fix_binding(b) for b in bindings]
-            self._cursor.execute(sql, *bindings)
+        self._cursor.execute(sql, *(() if bindings is None else bindings))
 
     @property
     def description(self):
         return self._cursor.description
-
-    @classmethod
-    def _fix_binding(cls, value) -> float | str:
-        if isinstance(value, NUMBERS):
-            return float(value)
-        elif isinstance(value, dt.datetime):
-            return f"'{value.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}'"
-        elif value is None:
-            return "''"
-        else:
-            escaped = str(value).replace("'", "\\'")
-            return f"'{escaped}'"
 
 
 def _atexit_cleanup_hc() -> None:

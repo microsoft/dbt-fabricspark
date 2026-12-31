@@ -15,6 +15,9 @@
   data feed, and consumers that track it keep working. `--full-refresh`, a change to the seed's
   columns, column types, partitioning, clustering or location, and a table whose Delta metadata
   cannot be read still recreate the table.
+- In Spark session mode, dbt only assigns statement job groups and cancels by group when the
+  PySpark gateway pins Python threads to JVM threads. Unpinned runtimes no longer risk dbt
+  mislabeling another statement's jobs; invocation-wide cancellation is unchanged.
 
 ### Improvements
 

@@ -44,6 +44,12 @@ Spark 4 enables ANSI SQL mode by default while Spark 3.5 does not. To keep dbt
 behavior consistent across both versions, session connections set
 `spark.sql.ansi.enabled` to `false`.
 
+Statement job groups and their descriptions require a pinned PySpark gateway.
+On an unpinned gateway, dbt doesn't assign job groups or cancel by group
+because those operations could refer to a different statement. The whole-run
+abort still cancels all jobs in the current Spark context and stops active
+streams in the session.
+
 ## Authentication Modes
 
 | Mode                  | Value             | Use Case                                                                | Required Fields                           |

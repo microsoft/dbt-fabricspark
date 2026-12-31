@@ -8,6 +8,8 @@ from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import pytest
 from dbt_common.exceptions import DbtRuntimeError
+from py4j.clientserver import ClientServer
+from py4j.java_gateway import JavaGateway
 
 from dbt.adapters.contracts.connection import Connection, ConnectionState
 from dbt.adapters.fabricspark.connections import FabricSparkConnectionManager
@@ -26,6 +28,10 @@ from dbt.adapters.fabricspark.session_retry import SessionCancelled
 
 class FakeAnalysisException(Exception):
     pass
+
+
+def _pinned_spark_context() -> MagicMock:
+    return MagicMock(_gateway=MagicMock(spec=ClientServer))
 
 
 def _make_session_connection(spark_session: Any) -> SessionConnection:
@@ -178,7 +184,7 @@ def test_session_connection_builds_hive_session_from_spark_config() -> None:
 
 
 def test_session_cancel_latches_before_cancelling_spark_work() -> None:
-    spark_context = MagicMock()
+    spark_context = _pinned_spark_context()
     spark_session = MagicMock()
     spark_session.sparkContext = spark_context
     spark_session.streams.active = ()
@@ -294,7 +300,7 @@ def test_spark_error_after_fail_fast_preserves_cancellation(phase):
 
 
 def test_session_cursor_rechecks_cancellation_immediately_before_sql() -> None:
-    spark_context = MagicMock()
+    spark_context = _pinned_spark_context()
     spark_session = MagicMock()
     spark_session.sparkContext = spark_context
     connection = _make_session_connection(spark_session)
@@ -336,7 +342,7 @@ def test_session_cursor_executes_and_fetches_rows() -> None:
 
 
 def test_session_cursor_labels_eager_and_lazy_spark_work() -> None:
-    spark_context = MagicMock()
+    spark_context = _pinned_spark_context()
     spark_context.getLocalProperty.return_value = None
     dataframe = MagicMock()
     dataframe.collect.return_value = [(1,)]
@@ -362,6 +368,35 @@ def test_session_cursor_labels_eager_and_lazy_spark_work() -> None:
     assert spark_context.setLocalProperty.call_args_list == cleanup * 2
 
 
+def test_unpinned_session_never_assigns_or_cancels_statement_groups(monkeypatch) -> None:
+    monkeypatch.setenv("PYSPARK_PIN_THREAD", "true")
+    spark_context = MagicMock(_gateway=MagicMock(spec=JavaGateway))
+    spark_session = MagicMock(sparkContext=spark_context)
+    spark_session.streams.active = ()
+    spark_session.sql.return_value.collect.return_value = [(1,)]
+    connection = _make_session_connection(spark_session)
+    wrapper = SessionConnectionWrapper(connection).cursor()
+    assert wrapper._cursor is not None
+    other = connection.cursor()
+
+    wrapper._cursor.execute("select 1")
+    other.execute_seed_insert([("2",)], "value STRING", ["value"], "target", 1)
+    assert wrapper._cursor.fetchall() == [(1,)]
+
+    spark_session.sql.assert_called_once_with("select 1")
+    spark_session.createDataFrame.return_value.selectExpr.return_value.write.insertInto.assert_called_once_with(
+        "target", overwrite=False
+    )
+    spark_context.getLocalProperty.assert_not_called()
+    spark_context.setJobGroup.assert_not_called()
+    spark_context.setLocalProperty.assert_not_called()
+
+    wrapper.cancel()
+
+    spark_context.cancelJobGroup.assert_not_called()
+    spark_context.cancelAllJobs.assert_called_once_with()
+
+
 def test_session_cursor_rejects_collect_after_session_cancellation() -> None:
     spark_session = MagicMock()
     connection = _make_session_connection(spark_session)
@@ -376,7 +411,7 @@ def test_session_cursor_rejects_collect_after_session_cancellation() -> None:
 
 
 def test_session_cursor_rejects_collect_if_cancelled_during_job_group_setup() -> None:
-    spark_context = MagicMock()
+    spark_context = _pinned_spark_context()
     spark_session = MagicMock()
     spark_session.sparkContext = spark_context
     connection = _make_session_connection(spark_session)
@@ -412,7 +447,7 @@ def test_session_cursor_job_group_fails_closed_after_cancellation() -> None:
 
 
 def test_session_cursor_restores_job_group_after_collect_failure() -> None:
-    spark_context = MagicMock()
+    spark_context = _pinned_spark_context()
     spark_context.getLocalProperty.return_value = None
     dataframe = MagicMock()
     dataframe.collect.side_effect = RuntimeError("collect failed")
@@ -493,7 +528,7 @@ def test_session_wrapper_strips_semicolon_and_passes_bindings() -> None:
 def test_session_wrapper_cancels_all_active_spark_work() -> None:
     cursor = MagicMock()
     cursor._job_group_id = "dbt:model.example.orders:job"
-    spark_context = MagicMock()
+    spark_context = _pinned_spark_context()
     first_query = MagicMock()
     second_query = MagicMock()
     handle = MagicMock()
@@ -529,7 +564,7 @@ def test_session_wrapper_cancel_without_active_job_group_still_cancels_all_work(
 def test_session_wrapper_cancel_continues_after_individual_failures() -> None:
     cursor = MagicMock()
     cursor._job_group_id = "dbt:model.example.orders:job"
-    spark_context = MagicMock()
+    spark_context = _pinned_spark_context()
     spark_context.cancelJobGroup.side_effect = RuntimeError("group cancel failed")
     spark_context.cancelAllJobs.side_effect = RuntimeError("all jobs cancel failed")
     failed_query = MagicMock()
@@ -555,6 +590,7 @@ def test_session_wrapper_cancel_continues_after_individual_failures() -> None:
 def _cancel_wrapper(queries: list[Any], timeout: float = 0.2) -> SessionConnectionWrapper:
     handle = MagicMock()
     handle.cursor.return_value._job_group_id = "dbt:model.example.orders:job"
+    handle._spark_session.sparkContext = _pinned_spark_context()
     handle._spark_session.streams.active = queries
     return SessionConnectionWrapper(handle, stream_stop_timeout_seconds=timeout).cursor()
 
@@ -865,7 +901,7 @@ def test_session_wrapper_cancel_survives_unavailable_diagnostic_channels() -> No
 
 
 def test_session_cursor_bulk_loads_seed_with_bounded_partitions() -> None:
-    spark_context = MagicMock()
+    spark_context = _pinned_spark_context()
     spark_context.getLocalProperty.return_value = None
     rdd = MagicMock()
     spark_context.parallelize.return_value = rdd
@@ -897,7 +933,7 @@ def test_session_cursor_bulk_loads_seed_with_bounded_partitions() -> None:
 
 
 def test_session_cursor_seed_rechecks_cancellation_before_parallelize() -> None:
-    spark_context = MagicMock()
+    spark_context = _pinned_spark_context()
     spark_session = MagicMock()
     spark_session.sparkContext = spark_context
     connection = _make_session_connection(spark_session)

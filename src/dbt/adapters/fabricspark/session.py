@@ -122,6 +122,13 @@ def _dbt_job_description(sql: str) -> str:
     return "dbt query"
 
 
+def _has_pinned_gateway(spark_context: Any) -> bool:
+    from py4j.clientserver import ClientServer
+
+    # Job groups and job tags both depend on JVM thread-local properties.
+    return isinstance(spark_context._gateway, ClientServer)
+
+
 def _load_pyspark() -> tuple[Any, type[Exception]]:
     try:
         from pyspark.sql import SparkSession
@@ -205,6 +212,9 @@ class SessionCursor:
             return
 
         spark_context = self._spark_session.sparkContext
+        if not _has_pinned_gateway(spark_context):
+            yield
+            return
         previous_properties = {
             name: spark_context.getLocalProperty(name) for name in SPARK_JOB_GROUP_PROPERTIES
         }
@@ -378,10 +388,17 @@ class SessionConnectionWrapper(FabricSparkConnectionWrapper):
         spark_context = spark_session.sparkContext
 
         if job_group_id is not None:
-            try:
-                spark_context.cancelJobGroup(job_group_id)
-            except Exception as exc:
-                _log_cancel_warning(f"Failed to cancel dbt Spark job group {job_group_id}: {exc}")
+            if _has_pinned_gateway(spark_context):
+                try:
+                    spark_context.cancelJobGroup(job_group_id)
+                except Exception as exc:
+                    _log_cancel_warning(
+                        f"Failed to cancel dbt Spark job group {job_group_id}: {exc}"
+                    )
+            else:
+                _log_cancel_warning(
+                    "Skipping dbt Spark job-group cancellation: the PySpark gateway is not pinned."
+                )
 
         try:
             spark_context.cancelAllJobs()

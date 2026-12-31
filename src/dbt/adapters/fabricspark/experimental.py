@@ -17,6 +17,7 @@ SHOW_COLUMNS = LIFECYCLE_COLUMNS | {"is_active", "last_progress", "last_failure"
 RUN_STATUSES = frozenset({"active", "initializing", "rebuilding", "restarted", "stopped"})
 # A run reports "stopping" until the engine confirms its termination; CREATE never accepts it.
 AWAIT_STATUSES = RUN_STATUSES | {"stopping"}
+MAX_POLL_INTERVAL = 5.0
 
 
 def require_experimental_unstable(adapter: Any, feature: str) -> None:
@@ -76,7 +77,8 @@ def _poll_settings(adapter: Any) -> tuple[float, float]:
         credentials.statement_timeout, "statement_timeout", zero_default=3600.0
     )
     interval = min(
-        5.0, max(0.1, _positive_seconds(credentials.poll_statement_wait, "poll_statement_wait"))
+        MAX_POLL_INTERVAL,
+        max(0.1, _positive_seconds(credentials.poll_statement_wait, "poll_statement_wait")),
     )
     return timeout, interval
 
@@ -168,6 +170,7 @@ def _await_streaming_table(
     deadline = time.monotonic() + timeout
     retry_policy = MessageRetryPolicy.for_job_retry(adapter.config.credentials)
     transient_failures = 0
+    delay = interval
     pattern = identifier.replace("\\", "\\\\").replace("'", "\\'")
     show_sql = f"SHOW STREAMING TABLES IN {namespace} LIKE '{pattern}'"
 
@@ -230,4 +233,5 @@ def _await_streaming_table(
             raise DbtRuntimeError(
                 f"Streaming table {expected['table_name']} returned inconsistent activity"
             )
-        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        delay = min(delay * 2, MAX_POLL_INTERVAL)
